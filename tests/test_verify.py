@@ -7,7 +7,11 @@ import verify
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = {"phala_aci": ROOT / "sample-receipt.json", "near_ai": ROOT / "fixtures/near-ai-sample.json",
             "near_ai_provider_tee": ROOT / "fixtures/near-ai-provider-tee-sample.json",
-            "dstack_compose": ROOT / "fixtures/dstack-compose-sample.json"}
+            "dstack_compose": ROOT / "fixtures/dstack-compose-sample.json",
+            "phala_aci_attestation": ROOT / "fixtures/phala-tdx-attestation-sample.json"}
+PHALA_TDX = ROOT / "fixtures/phala-tdx-attestation-sample.json"
+PIN_BUNDLE = ROOT / "fixtures/pin-bundle-sample.json"
+PIN_SIGNER = ROOT / "fixtures/pin-bundle-signer.pub.json"
 COMPOSE = ROOT / "fixtures/dstack-compose-sample.json"
 
 def load(p): return json.loads(Path(p).read_text())
@@ -24,12 +28,12 @@ def test_all_formats_pass(path):
 
 def test_demo_tamper_python():
     r = run_py("--demo-tamper"); assert r.returncode == 0, r.stdout + r.stderr
-    assert "PASS" in r.stdout and r.stdout.count("NOT VERIFIED") == 9
+    assert "PASS" in r.stdout and r.stdout.count("NOT VERIFIED") == 14
 
 def test_demo_tamper_node():
     r = subprocess.run(["node", str(ROOT / "verify.mjs"), "--demo-tamper"], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.count("NOT VERIFIED") == 9
+    assert r.stdout.count("NOT VERIFIED") == 14
 
 @pytest.mark.parametrize("name,mutate", [
     ("edited answer byte", lambda b: b.update(response_bytes_b64=base64.b64encode(
@@ -241,3 +245,268 @@ def test_conflicting_duplicate_compose_hash_rejected():
     b["attestation"]["event_log"].insert(1, dup)
     _rechain(b)
     assert verify.verify(b)["rtmr3_replay"] is False
+
+# ---- v0.4.0: real Phala TDX, quote parser, pinning, nonce, hostname, dstack 0x03, DCAP, ADR-0081 ----
+
+import importlib.util as _ilu
+import struct as _struct
+
+TDX_PUB = load(PIN_SIGNER)["public_key_hex"]
+
+def _tdx_bundle():
+    return load(PHALA_TDX)
+
+def _quote_bytes_of(b):
+    return bytearray(bytes.fromhex(b["report"]["attestation"]["evidence"]["quote"].removeprefix("0x")))
+
+def _set_quote(b, q):
+    b["report"]["attestation"]["evidence"]["quote"] = "0x" + bytes(q).hex()
+
+def _parsed_tdx(b=None):
+    b = b or _tdx_bundle()
+    return verify.parse_tdx_quote_body(_quote_bytes_of(b))
+
+def test_real_phala_tdx_passes_python_and_node_parity():
+    b = _tdx_bundle()
+    checks = verify.verify(b)
+    assert all(checks.values()), checks
+    assert checks["mr_config_id"] is True and checks["tdx_quote_parsed"] is True
+    py = json.loads(run_py("--json", PHALA_TDX).stdout)
+    nd = json.loads(run_node("--json", PHALA_TDX).stdout)
+    assert py["format"] == nd["format"] == "phala_aci_attestation"
+    assert py["verified"] == nd["verified"] is True
+    assert py["checks"] == nd["checks"] and py["receipt_id"] == nd["receipt_id"]
+    assert run_py(PHALA_TDX).returncode == 0 and run_node(PHALA_TDX).returncode == 0
+
+def test_tdx_parser_v4_and_synthetic_v5():
+    p = _parsed_tdx()
+    assert p["version"] == 4 and p["tee_type"] == 0x81 and p["debug"] is False
+    q = _quote_bytes_of(_tdx_bundle()); body = bytes(q[48:632]); sig = bytes(q[636:])
+    # v5 body_type=2 (584B)
+    hdr5 = _struct.pack("<HHI", 5, 2, 0x81) + bytes(40)
+    v5 = hdr5 + _struct.pack("<HI", 2, 584) + body + _struct.pack("<I", len(sig)) + sig
+    pv = verify.parse_tdx_quote_body(v5)
+    assert pv["version"] == 5 and pv["mr_td"] == p["mr_td"] and pv["debug"] is False
+    # v5 body_type=3 (648B): 64 extra trailing body bytes
+    v5b = hdr5 + _struct.pack("<HI", 3, 648) + body + bytes(64) + _struct.pack("<I", len(sig)) + sig
+    assert verify.parse_tdx_quote_body(v5b)["mr_td"] == p["mr_td"]
+    # invalid tee_type
+    bad = bytearray(v5); _struct.pack_into("<I", bad, 4, 0x82)
+    with pytest.raises(ValueError): verify.parse_tdx_quote_body(bytes(bad))
+    # truncated sig_len, sig_len < 64, and non-zero trailing bytes
+    with pytest.raises(ValueError): verify.parse_tdx_quote_body(v5[:54 + 584 + 4 + 2])
+    huge = bytearray(v5); _struct.pack_into("<I", huge, 54 + 584, 999999)
+    with pytest.raises(ValueError): verify.parse_tdx_quote_body(bytes(huge))
+    zero_sig = bytearray(v5); _struct.pack_into("<I", zero_sig, 54 + 584, 0)
+    with pytest.raises(ValueError): verify.parse_tdx_quote_body(bytes(zero_sig))
+    bad_trail = bytearray(q); bad_trail[-1] ^= 0x01
+    with pytest.raises(ValueError): verify.parse_tdx_quote_body(bytes(bad_trail))
+    # debug bit
+    dbg = bytearray(q); dbg[48 + 120] |= 1
+    assert verify.parse_tdx_quote_body(bytes(dbg))["debug"] is True
+    b = _tdx_bundle(); _set_quote(b, dbg)
+    assert verify.verify(b)["tdx_not_debug"] is False
+
+def _boot_pin():
+    p = _parsed_tdx()
+    return ":".join([p["mr_td"], p["rtmr0"], p["rtmr1"], p["rtmr2"]])
+
+def test_boot_register_pinning_python_and_node():
+    pin = _boot_pin(); b = _tdx_bundle()
+    assert verify.verify(b, pin_boot_registers=pin)["pinned_boot_registers"] is True
+    bad = pin.replace(pin[:2], "ff" if pin[:2] != "ff" else "00")
+    assert verify.verify(b, pin_boot_registers=bad)["pinned_boot_registers"] is False
+    r = run_py("--json", "--pin-boot-registers", pin, PHALA_TDX); assert r.returncode == 0 and json.loads(r.stdout)["checks"]["pinned_boot_registers"] is True
+    r = run_py("--json", "--pin-boot-registers", bad, PHALA_TDX); assert r.returncode == 1
+    r = run_node("--json", "--pin-boot-registers", pin, PHALA_TDX); assert r.returncode == 0 and json.loads(r.stdout)["checks"]["pinned_boot_registers"] is True
+    r = run_node("--json", "--pin-boot-registers", bad, PHALA_TDX); assert r.returncode == 1
+
+def test_report_data_binding_and_nonce():
+    b = _tdx_bundle(); nonce = b["nonce"]
+    assert verify.verify(b)["report_data_binding"] is True
+    assert verify.verify(b, nonce=nonce)["report_data_binding"] is True
+    assert verify.verify(b, nonce="00" * 32)["report_data_binding"] is False
+    # mismatched quote_report_data in evidence
+    c = copy.deepcopy(b); c["report"]["attestation"]["evidence"]["quote_report_data"] = "00" * 64
+    assert verify.verify(c)["report_data_binding"] is False
+    r = run_py("--json", "--nonce", nonce, PHALA_TDX); assert r.returncode == 0
+    r = run_py("--json", "--nonce", "00" * 32, PHALA_TDX); assert r.returncode == 1
+    r = run_node("--json", "--nonce", nonce, PHALA_TDX); assert r.returncode == 0
+    r = run_node("--json", "--nonce", "00" * 32, PHALA_TDX); assert r.returncode == 1
+
+def _mutate_tdx_compose(b, fn):
+    ev = b["report"]["attestation"]["evidence"]
+    ac = json.loads(ev["app_compose"]); fn(ac)
+    ev["app_compose"] = json.dumps(ac, indent=2, sort_keys=True)
+    return b
+
+def test_dstack_mr_config_v3_tampering():
+    assert verify.verify(_tdx_bundle())["mr_config_id"] is True
+    # tampered mr_config_id in quote
+    b = _tdx_bundle(); q = _quote_bytes_of(b); q[48 + 184 + 1] ^= 0xFF; _set_quote(b, q)
+    assert verify.verify(b)["mr_config_id"] is False
+    # tampered key-provider event: recompute digest + RTMR3 chain
+    b = _tdx_bundle(); ev = b["report"]["attestation"]["evidence"]
+    log = json.loads(ev["event_log"])
+    for e in log:
+        if e.get("event") == "key-provider" and e.get("imr") == 3:
+            doc = json.loads(bytes.fromhex(e["event_payload"])); doc["name"] = "evil-provider"
+            e["event_payload"] = json.dumps(doc, separators=(",", ":"), sort_keys=True).encode().hex()
+            e["digest"] = hashlib.sha384(verify.canonical_json({"name": "key-provider", "payload": e["event_payload"], "type": e["event_type"]})).hexdigest()
+    acc = bytes(48)
+    for e in log:
+        if e.get("imr") == 3: acc = hashlib.sha384(acc + bytes.fromhex(e["digest"])).digest()
+    b["report"]["attestation"]["rtmr3"] = acc.hex()
+    ev["event_log"] = json.dumps(log)
+    assert verify.verify(b)["mr_config_id"] is False
+    # non-empty init_script list (manifest_version 3)
+    b = _mutate_tdx_compose(_tdx_bundle(), lambda ac: ac.__setitem__("init_script", ["echo hi"]))
+    assert verify.verify(b)["mr_config_id"] is False
+
+def _hostname_mutate(b, needle, repl):
+    def fn(ac):
+        assert needle in ac["docker_compose_file"]
+        ac["docker_compose_file"] = ac["docker_compose_file"].replace(needle, repl, 1)
+    return _mutate_tdx_compose(b, fn)
+
+def test_hostname_tee_policy():
+    assert verify.verify(_tdx_bundle(), hostname="tee.redpill.ai")["hostname_tee_policy"] is True
+    assert verify.verify(_tdx_bundle(), hostname="evil.example")["hostname_tee_policy"] is False
+    assert run_py("--json", "--hostname", "tee.redpill.ai", PHALA_TDX).returncode == 0
+    assert run_py("--json", "--hostname", "evil.example", PHALA_TDX).returncode == 1
+    assert run_node("--json", "--hostname", "tee.redpill.ai", PHALA_TDX).returncode == 0
+    assert run_node("--json", "--hostname", "evil.example", PHALA_TDX).returncode == 1
+    # allow_non_tee_domains in gateway-config (JSON form)
+    b = _hostname_mutate(_tdx_bundle(), '"middleware": {', '"middleware": {\n          "allow_non_tee_domains": ["tee.redpill.ai"],')
+    assert verify.verify(b)["hostname_tee_policy"] is False
+    # tee_only_domains missing the host
+    b = _hostname_mutate(_tdx_bundle(), '"middleware": {', '"middleware": {\n          "tee_only_domains": ["other.example"],')
+    assert verify.verify(b)["hostname_tee_policy"] is False
+    # env-var smuggling of allow_non_tee_domains
+    b = _tdx_bundle()
+    ev = b["report"]["attestation"]["evidence"]; ac = json.loads(ev["app_compose"])
+    ac["docker_compose_file"] += '\n      ALLOW_NON_TEE_DOMAINS: "tee.redpill.ai"\n'
+    ev["app_compose"] = json.dumps(ac)
+    assert verify.verify(b)["hostname_tee_policy"] is False
+
+def test_offline_dcap_requires_collateral():
+    assert run_py("--verify-quote", PHALA_TDX).returncode == 2
+
+@pytest.mark.skipif(_ilu.find_spec("dcap_qvl") is None, reason="dcap-qvl not installed")
+def test_offline_dcap_real_quote(tmp_path):
+    b = _tdx_bundle(); epoch = b["captured_at"]
+    r = run_py("--verify-quote", "--collateral", "fixtures/phala-tdx-collateral-sample.json", "--at-epoch", epoch, PHALA_TDX)
+    assert r.returncode == 0, r.stdout + r.stderr
+    # flip a byte inside the ECDSA quote signature (offset 636..700): parser still passes, DCAP catches it
+    c = copy.deepcopy(b); q = bytearray(bytes.fromhex(c["report"]["attestation"]["evidence"]["quote"].removeprefix("0x")))
+    q[636 + 10] ^= 0x01
+    c["report"]["attestation"]["evidence"]["quote"] = "0x" + q.hex()
+    p = tmp_path / "flipped_sig.json"; p.write_text(json.dumps(c))
+    r = run_py("--json", "--verify-quote", "--collateral", "fixtures/phala-tdx-collateral-sample.json", "--at-epoch", epoch, p)
+    assert r.returncode == 1, r.stdout + r.stderr
+    res = json.loads(r.stdout)
+    assert res["checks"]["tdx_quote_parsed"] is True and res["checks"]["dcap_quote"] is False, res
+
+def test_pin_bundle_fixture_python_and_node():
+    raw = Path(PIN_BUNDLE).read_bytes()
+    assert all(verify.verify_pin_bundle(raw, signer_key_hex=TDX_PUB, min_seq=0).values())
+    assert not all(verify.verify_pin_bundle(raw, signer_key_hex=TDX_PUB, min_seq=1).values())
+    r = run_py("--json", "--verify-pins", "--signer-key", TDX_PUB, PIN_BUNDLE); assert r.returncode == 0 and json.loads(r.stdout)["verified"] is True
+    assert run_py("--json", "--verify-pins", "--signer-key", TDX_PUB, "--min-seq", "1", PIN_BUNDLE).returncode == 1
+    r = run_node("--json", "--verify-pins", "--signer-key", TDX_PUB, PIN_BUNDLE); assert r.returncode == 0 and json.loads(r.stdout)["verified"] is True
+    assert run_node("--json", "--verify-pins", "--signer-key", TDX_PUB, "--min-seq", "1", PIN_BUNDLE).returncode == 1
+
+def _ephemeral_sign(pins, seq, issued_at, signer_id="test-pin-signer"):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    priv = Ed25519PrivateKey.generate()
+    pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    msg = verify.pin_bundle_canonical_bytes(pins, seq=seq, issued_at=issued_at, signer_id=signer_id)
+    bundle = {"issued_at": issued_at, "pins": pins, "schema": 1, "seq": seq, "signer_id": signer_id,
+              "sig": base64.b64encode(priv.sign(msg)).decode()}
+    return json.dumps(bundle, separators=(",", ":"), sort_keys=True).encode(), pub
+
+def test_pin_bundle_ephemeral_integer_and_fractional(tmp_path):
+    pins = json.loads(Path(PIN_BUNDLE).read_text())["pins"]
+    for issued_at in (1798475200, 1798475200.5):
+        raw, pub = _ephemeral_sign(pins, 2, issued_at)
+        assert all(verify.verify_pin_bundle(raw, signer_key_hex=pub, min_seq=0).values()), issued_at
+        p = tmp_path / f"ephemeral-{issued_at}.json"; p.write_text(raw.decode())
+        assert run_py("--json", "--verify-pins", "--signer-key", pub, p).returncode == 0
+        assert run_node("--json", "--verify-pins", "--signer-key", pub, p).returncode == 0
+
+@pytest.mark.parametrize("mutate", [
+    lambda p: p.__setitem__("report_data_binding", "loose"),
+    lambda p: p.__setitem__("allow_tcb_status", ["OutOfDate"]),
+    lambda p: p.__setitem__("tls_pin", "optional"),
+    lambda p: p.__setitem__("tls_ingress_evidence", False),
+    lambda p: p.__setitem__("pccs_url", "https://evil.example"),
+    lambda p: p.__setitem__("pccs_url", ""),
+    lambda p: p.pop("compose_policy"),
+    lambda p: p.pop("measurements"),
+    lambda p: p.__setitem__("extra_tls_spki_sha256", ["a" * 64]),
+    lambda p: p.__setitem__("unknown_evil_key", True),
+    lambda p: p["compose_policy"]["fields"].__setitem__("public_logs", True),
+    lambda p: p["compose_policy"]["fields"].__setitem__("init_script", ["echo hi"]),
+    lambda p: p["compose_policy"]["rules"].__setitem__("publishers", ["ghcr.io/evil/"]),
+    lambda p: p["compose_policy"]["rules"].__setitem__("publishers", []),
+])
+def test_pin_bundle_validly_signed_guardrail_weakening_rejected(mutate):
+    pins = copy.deepcopy(json.loads(Path(PIN_BUNDLE).read_text())["pins"]); mutate(pins)
+    raw, pub = _ephemeral_sign(pins, 2, 1798475200.5)
+    checks = verify.verify_pin_bundle(raw, signer_key_hex=pub, min_seq=0)
+    assert checks["signature"] is True and checks["guardrails"] is False, checks
+
+def test_adversarial_audit_regressions(tmp_path):
+    # 1. Duplicate gateway-config block rejected (last-wins smuggling)
+    b = _tdx_bundle()
+    ev = b["report"]["attestation"]["evidence"]; ac = json.loads(ev["app_compose"])
+    ac["docker_compose_file"] += '\n  gateway-config:\n    content: |\n      {"tls":{"domain_certificates":[{"domain":"tee.redpill.ai","certificate_path":"/evidences/cert-tee.redpill.ai.pem"}]},"allow_non_tee_domains":["tee.redpill.ai"]}\n'
+    ev["app_compose"] = json.dumps(ac)
+    assert verify.verify(b)["hostname_tee_policy"] is False
+
+    # 2. allow_non_tee_domains: null and tee_only_domains: null fail closed
+    for field in ("allow_non_tee_domains", "tee_only_domains"):
+        b2 = _hostname_mutate(_tdx_bundle(), '"middleware": {', f'"middleware": {{\n          "{field}": null,')
+        assert verify.verify(b2)["hostname_tee_policy"] is False, field
+
+    # 3. Unsafe certificate_path rejected
+    b3 = _hostname_mutate(_tdx_bundle(), '/evidences/cert-tee.redpill.ai.pem', '/etc/passwd')
+    assert verify.verify(b3)["hostname_tee_policy"] is False
+
+    # 4. Compose policy rejects build:, extends:, include:, flow-style image:, and alias image:
+    for bad_line in (
+        "    build: .",
+        "    extends: evil",
+        "include:\n  - evil.yml",
+        "  evil: {image: evil:latest}",
+        "    image: *evil_anchor",
+    ):
+        bc = _set_compose(copy.deepcopy(load(COMPOSE)), lambda c, bl=bad_line: c.__setitem__("docker_compose_file", c["docker_compose_file"] + "\n" + bl + "\n"))
+        assert verify.verify(bc)["compose_policy"] is False, bad_line
+
+    # 5. Non-ASCII label inside pin bundle verifies identically in Python and Node
+    pins = copy.deepcopy(json.loads(Path(PIN_BUNDLE).read_text())["pins"])
+    pins["measurements"][0]["label"] = "café-tdx"
+    raw, pub = _ephemeral_sign(pins, 3, 1798475200.5)
+    p = tmp_path / "utf8-pin.json"; p.write_bytes(raw)
+    assert run_py("--json", "--verify-pins", "--signer-key", pub, p).returncode == 0
+    assert run_node("--json", "--verify-pins", "--signer-key", pub, p).returncode == 0
+
+    # 6. Duplicate JSON keys in outer bundle rejected in both Python and Node
+    raw_s = Path(FIXTURES["phala_aci"]).read_text().replace('"model":', '"model":"x","model":', 1)
+    pd = tmp_path / "dup-outer.json"; pd.write_text(raw_s)
+    assert run_py("--json", pd).returncode == 1
+    assert run_node("--json", pd).returncode == 1
+
+    # 7. Node refuses --verify-quote with exit 2
+    assert run_node("--verify-quote", PHALA_TDX).returncode == 2
+
+def test_pin_bundle_duplicate_keys_rejected(tmp_path):
+    text = Path(PIN_BUNDLE).read_text()
+    assert '"seq": 1' in text
+    dup = text.replace('"seq": 1', '"seq": 1, "seq": 1', 1)
+    assert not all(verify.verify_pin_bundle(dup.encode(), signer_key_hex=TDX_PUB, min_seq=0).values())
+    p = tmp_path / "dup-pin.json"; p.write_text(dup)
+    assert run_py("--json", "--verify-pins", "--signer-key", TDX_PUB, p).returncode == 1
+    assert run_node("--json", "--verify-pins", "--signer-key", TDX_PUB, p).returncode == 1

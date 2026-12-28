@@ -1,0 +1,49 @@
+{
+  "issued_at": 1798475200.5,
+  "pins": {
+    "allow_tcb_status": [
+      "UpToDate",
+      "SWHardeningNeeded"
+    ],
+    "compose_policy": {
+      "fields": {
+        "gateway_enabled": true,
+        "init_script": [],
+        "kms_enabled": true,
+        "local_key_provider_enabled": false,
+        "pre_launch_script": "",
+        "public_logs": false
+      },
+      "rules": {
+        "publishers": [
+          "ghcr.io/dstack-tee/",
+          "ghcr.io/redpill-ai/",
+          "ghcr.io/edgelesssys/privatemode/",
+          "ghcr.io/phala-network/",
+          "prom/",
+          "grafana/"
+        ]
+      }
+    },
+    "gateway": "tee.redpill.ai",
+    "measurements": [
+      {
+        "label": "phala-tee-redpill-base",
+        "mr_td": "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+        "rtmr0": "d6118f0eeb30e9d9178d2b9106dddd002d979b6fa79bdec415051afae2021384c29a32d2f6454fa369617598378ffb5e",
+        "rtmr1": "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+        "rtmr2": "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6"
+      }
+    ],
+    "pccs_url": "https://pccs.phala.network",
+    "reject_advisories": [],
+    "report_data_binding": "strict",
+    "schema": 1,
+    "tls_ingress_evidence": true,
+    "tls_pin": "required"
+  },
+  "schema": 1,
+  "seq": 1,
+  "sig": "57wl3/3upzuaVim4pYJuPkxZo7+EDdcOjTuQqWq5afC3mlaQadf6ySpB8I0wWsq1mk4m9+XH+jaoiKCOE8HwCA==",
+  "signer_id": "demo-pin-signer"
+}

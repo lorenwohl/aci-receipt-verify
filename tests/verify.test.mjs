@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { verify, detectFormat, canon } from "../verify.mjs";
+import { verify, detectFormat, canon, parseTdxQuoteBody, verifyPinBundle, pinBundleCanonicalBytes } from "../verify.mjs";
+import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 
 const load = (p) => JSON.parse(readFileSync(new URL(`../${p}`, import.meta.url), "utf8"));
 const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -139,8 +140,170 @@ test("conflicting duplicate compose-hash rejected", async () => {
   b.attestation.event_log.splice(1, 0, dup); rechain(b);
   assert.equal((await verify(b)).rtmr3_replay, false);
 });
-test("demo-tamper catches all 9", async () => {
+test("demo-tamper catches all 14", async () => {
   const { execFile } = await import("node:child_process");
   const out = await new Promise(res => execFile("node", ["./verify.mjs", "--demo-tamper"], {cwd: new URL("..", import.meta.url).pathname}, (e, stdout) => res({code: e?.code ?? 0, stdout})));
-  assert.equal(out.code, 0, out.stdout); assert.equal(out.stdout.split("NOT VERIFIED").length - 1, 9);
+  assert.equal(out.code, 0, out.stdout); assert.equal(out.stdout.split("NOT VERIFIED").length - 1, 14);
+});
+
+const TDX = load("fixtures/phala-tdx-attestation-sample.json");
+const PIN_PUB = load("fixtures/pin-bundle-signer.pub.json").public_key_hex;
+const { execFile } = await import("node:child_process");
+const ROOT = new URL("..", import.meta.url).pathname;
+const runNode = (args) => new Promise(res => execFile("node", ["./verify.mjs", ...args], {cwd: ROOT}, (e, stdout, stderr) => res({code: e?.code ?? 0, stdout, stderr})));
+const quoteBytes = (b) => Buffer.from(b.report.attestation.evidence.quote.replace(/^0x/, ""), "hex");
+const setQuote = (b, q) => { b.report.attestation.evidence.quote = "0x" + Buffer.from(q).toString("hex"); };
+
+test("real Phala TDX fixture verifies", async () => {
+  const checks = await verify(structuredClone(TDX));
+  assert.ok(Object.values(checks).every(Boolean), JSON.stringify(checks));
+  const r = await runNode(["--json", "fixtures/phala-tdx-attestation-sample.json"]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout).format, "phala_aci_attestation");
+});
+
+test("TDX parser v4 and synthetic v5", () => {
+  const p = parseTdxQuoteBody(quoteBytes(TDX));
+  assert.equal(p.version, 4); assert.equal(p.tee_type, 0x81); assert.equal(p.debug, false);
+  const q = quoteBytes(TDX); const body = q.subarray(48, 632); const sig = q.subarray(636);
+  const hdr = Buffer.alloc(48); hdr.writeUInt16LE(5, 0); hdr.writeUInt16LE(2, 2); hdr.writeUInt32LE(0x81, 4);
+  const mk = (bt, bs, extra) => { const bh = Buffer.alloc(6); bh.writeUInt16LE(bt, 0); bh.writeUInt32LE(bs, 2);
+    const sl = Buffer.alloc(4); sl.writeUInt32LE(sig.length, 0);
+    return Buffer.concat([hdr, bh, body, extra, sl, sig]); };
+  assert.equal(parseTdxQuoteBody(mk(2, 584, Buffer.alloc(0))).mr_td, p.mr_td);
+  assert.equal(parseTdxQuoteBody(mk(3, 648, Buffer.alloc(64))).mr_td, p.mr_td);
+  const bad = Buffer.from(mk(2, 584, Buffer.alloc(0))); bad.writeUInt32LE(0x82, 4);
+  assert.throws(() => parseTdxQuoteBody(bad), /tee_type/);
+  assert.throws(() => parseTdxQuoteBody(mk(2, 584, Buffer.alloc(0)).subarray(0, 54 + 584 + 6)), /signature/);
+  const zeroSig = Buffer.from(mk(2, 584, Buffer.alloc(0))); zeroSig.writeUInt32LE(0, 54 + 584);
+  assert.throws(() => parseTdxQuoteBody(zeroSig), /too short/);
+  const badTrail = Buffer.from(q); badTrail[badTrail.length - 1] ^= 1;
+  assert.throws(() => parseTdxQuoteBody(badTrail), /trailing/);
+  const dbg = Buffer.from(q); dbg[48 + 120] |= 1;
+  assert.equal(parseTdxQuoteBody(dbg).debug, true);
+});
+
+test("boot-register pinning", async () => {
+  const p = parseTdxQuoteBody(quoteBytes(TDX));
+  const pin = [p.mr_td, p.rtmr0, p.rtmr1, p.rtmr2].join(":");
+  assert.equal((await verify(structuredClone(TDX), { pinBootRegisters: pin })).pinned_boot_registers, true);
+  const bad = ("ff" + pin.slice(2));
+  assert.equal((await verify(structuredClone(TDX), { pinBootRegisters: bad })).pinned_boot_registers, false);
+  assert.equal((await runNode(["--json", "--pin-boot-registers", pin, "fixtures/phala-tdx-attestation-sample.json"])).code, 0);
+  assert.equal((await runNode(["--json", "--pin-boot-registers", bad, "fixtures/phala-tdx-attestation-sample.json"])).code, 1);
+});
+
+test("report_data_binding and nonce", async () => {
+  assert.equal((await verify(structuredClone(TDX))).report_data_binding, true);
+  assert.equal((await verify(structuredClone(TDX), { nonce: TDX.nonce })).report_data_binding, true);
+  assert.equal((await verify(structuredClone(TDX), { nonce: "00".repeat(32) })).report_data_binding, false);
+  const c = structuredClone(TDX); c.report.attestation.evidence.quote_report_data = "00".repeat(64);
+  assert.equal((await verify(c)).report_data_binding, false);
+  assert.equal((await runNode(["--json", "--nonce", TDX.nonce, "fixtures/phala-tdx-attestation-sample.json"])).code, 0);
+  assert.equal((await runNode(["--json", "--nonce", "00".repeat(32), "fixtures/phala-tdx-attestation-sample.json"])).code, 1);
+});
+
+const setTdxCompose = (b, fn) => { const ev = b.report.attestation.evidence; const ac = JSON.parse(ev.app_compose); fn(ac); ev.app_compose = JSON.stringify(ac, null, 2); return b; };
+test("dstack 0x03 mr_config_id tampering", async () => {
+  assert.equal((await verify(structuredClone(TDX))).mr_config_id, true);
+  const b = structuredClone(TDX); const q = Buffer.from(quoteBytes(b)); q[48 + 184 + 1] ^= 0xff; setQuote(b, q);
+  assert.equal((await verify(b)).mr_config_id, false);
+  const c = structuredClone(TDX); const ev = c.report.attestation.evidence; const log = JSON.parse(ev.event_log);
+  for (const e of log) if (e.event === "key-provider" && e.imr === 3) {
+    const doc = JSON.parse(Buffer.from(e.event_payload, "hex").toString()); doc.name = "evil-provider";
+    e.event_payload = Buffer.from(JSON.stringify(doc)).toString("hex");
+    const h = Buffer.alloc(4); h.writeUInt32LE(e.event_type, 0);
+    e.digest = createHash("sha384").update(Buffer.concat([h, Buffer.from(":"), Buffer.from("key-provider"), Buffer.from(":"), Buffer.from(e.event_payload, "hex")])).digest("hex");
+  }
+  let acc = Buffer.alloc(48); for (const e of log) if (e.imr === 3) acc = createHash("sha384").update(Buffer.concat([acc, Buffer.from(e.digest, "hex")])).digest();
+  c.report.attestation.rtmr3 = acc.toString("hex"); ev.event_log = JSON.stringify(log);
+  assert.equal((await verify(c)).mr_config_id, false);
+  const d = setTdxCompose(structuredClone(TDX), (ac) => { ac.init_script = ["echo hi"]; });
+  assert.equal((await verify(d)).mr_config_id, false);
+});
+
+test("hostname_tee_policy", async () => {
+  assert.equal((await verify(structuredClone(TDX), { hostname: "tee.redpill.ai" })).hostname_tee_policy, true);
+  assert.equal((await verify(structuredClone(TDX), { hostname: "evil.example" })).hostname_tee_policy, false);
+  assert.equal((await runNode(["--json", "--hostname", "tee.redpill.ai", "fixtures/phala-tdx-attestation-sample.json"])).code, 0);
+  assert.equal((await runNode(["--json", "--hostname", "evil.example", "fixtures/phala-tdx-attestation-sample.json"])).code, 1);
+  const nonTee = setTdxCompose(structuredClone(TDX), (ac) => { ac.docker_compose_file = ac.docker_compose_file.replace('"middleware": {', '"middleware": {\n          "allow_non_tee_domains": ["tee.redpill.ai"],', 1); });
+  assert.equal((await verify(nonTee)).hostname_tee_policy, false);
+  const missing = setTdxCompose(structuredClone(TDX), (ac) => { ac.docker_compose_file = ac.docker_compose_file.replace('"middleware": {', '"middleware": {\n          "tee_only_domains": ["other.example"],', 1); });
+  assert.equal((await verify(missing)).hostname_tee_policy, false);
+  const smuggle = setTdxCompose(structuredClone(TDX), (ac) => { ac.docker_compose_file += '\n      ALLOW_NON_TEE_DOMAINS: "tee.redpill.ai"\n'; });
+  assert.equal((await verify(smuggle)).hostname_tee_policy, false);
+});
+
+test("ADR-0081 pin bundle fixture, rollback, duplicate keys", async () => {
+  const raw = readFileSync(new URL("../fixtures/pin-bundle-sample.json", import.meta.url));
+  assert.ok(Object.values(await verifyPinBundle(raw, { signerKeyHex: PIN_PUB, minSeq: 0 })).every(Boolean));
+  assert.ok(!Object.values(await verifyPinBundle(raw, { signerKeyHex: PIN_PUB, minSeq: 1 })).every(Boolean));
+  assert.equal((await runNode(["--json", "--verify-pins", "--signer-key", PIN_PUB, "fixtures/pin-bundle-sample.json"])).code, 0);
+  assert.equal((await runNode(["--json", "--verify-pins", "--signer-key", PIN_PUB, "--min-seq", "1", "fixtures/pin-bundle-sample.json"])).code, 1);
+  const dup = Buffer.from(raw.toString().replace('"seq": 1', '"seq": 1, "seq": 1', 1), "utf8");
+  assert.ok(!Object.values(await verifyPinBundle(dup, { signerKeyHex: PIN_PUB })).every(Boolean));
+});
+
+const ephemeralBundle = (pins, seq, issued_at) => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pub = Buffer.from(publicKey.export({ format: "der", type: "spki" }).subarray(-32)).toString("hex");
+  const msg = pinBundleCanonicalBytes(pins, { seq, issued_at, signer_id: "test-pin-signer" });
+  return { raw: Buffer.from(JSON.stringify({ issued_at, pins, schema: 1, seq, signer_id: "test-pin-signer", sig: cryptoSign(null, msg, privateKey).toString("base64") })), pub };
+};
+test("ADR-0081 ephemeral Ed25519 bundles, integer and fractional issued_at", async () => {
+  const pins = load("fixtures/pin-bundle-sample.json").pins;
+  for (const issued_at of [1798475200, 1798475200.5]) {
+    const { raw, pub } = ephemeralBundle(pins, 2, issued_at);
+    assert.ok(Object.values(await verifyPinBundle(raw, { signerKeyHex: pub })).every(Boolean), String(issued_at));
+    const { writeFileSync, mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const p = mkdtempSync(tmpdir() + "/pin-bundle-") + "/bundle.json"; writeFileSync(p, raw);
+    assert.equal((await runNode(["--json", "--verify-pins", "--signer-key", pub, p])).code, 0);
+  }
+});
+test("ADR-0081 validly signed guardrail weakening rejected", async () => {
+  const base = load("fixtures/pin-bundle-sample.json").pins;
+  const muts = [
+    (p) => { p.report_data_binding = "loose"; },
+    (p) => { p.allow_tcb_status = ["OutOfDate"]; },
+    (p) => { p.tls_pin = "optional"; },
+    (p) => { p.tls_ingress_evidence = false; },
+    (p) => { p.pccs_url = "https://evil.example"; },
+    (p) => { p.pccs_url = ""; },
+    (p) => { delete p.compose_policy; },
+    (p) => { delete p.measurements; },
+    (p) => { p.extra_tls_spki_sha256 = ["a".repeat(64)]; },
+    (p) => { p.unknown_evil_key = true; },
+    (p) => { p.compose_policy.fields.public_logs = true; },
+    (p) => { p.compose_policy.fields.init_script = ["echo hi"]; },
+    (p) => { p.compose_policy.rules.publishers = ["ghcr.io/evil/"]; },
+    (p) => { p.compose_policy.rules.publishers = []; },
+  ];
+  for (const m of muts) {
+    const pins = structuredClone(base); m(pins);
+    const { raw, pub } = ephemeralBundle(pins, 2, 1798475200.5);
+    const checks = await verifyPinBundle(raw, { signerKeyHex: pub });
+    assert.equal(checks.signature, true); assert.equal(checks.guardrails, false, JSON.stringify(checks));
+  }
+});
+
+test("adversarial audit regressions in Node", async () => {
+  // Duplicate gateway-config rejected
+  const dupGw = setTdxCompose(structuredClone(TDX), (ac) => {
+    ac.docker_compose_file += '\n  gateway-config:\n    content: |\n      {"tls":{"domain_certificates":[{"domain":"tee.redpill.ai","certificate_path":"/evidences/cert-tee.redpill.ai.pem"}]},"allow_non_tee_domains":["tee.redpill.ai"]}\n';
+  });
+  assert.equal((await verify(dupGw)).hostname_tee_policy, false);
+  // allow_non_tee_domains: null fails closed
+  const nullNonTee = setTdxCompose(structuredClone(TDX), (ac) => {
+    ac.docker_compose_file = ac.docker_compose_file.replace('"middleware": {', '"middleware": {\n          "allow_non_tee_domains": null,', 1);
+  });
+  assert.equal((await verify(nullNonTee)).hostname_tee_policy, false);
+  // Compose build: and flow-style image rejected
+  for (const badLine of ["    build: .", "  evil: {image: evil:latest}", "    image: *evil"]) {
+    const bc = setCompose(structuredClone(load("fixtures/dstack-compose-sample.json")), (c) => { c.docker_compose_file += "\n" + badLine + "\n"; });
+    assert.equal((await verify(bc)).compose_policy, false, badLine);
+  }
+  // --verify-quote refused with exit 2
+  assert.equal((await runNode(["--verify-quote", "fixtures/phala-tdx-attestation-sample.json"])).code, 2);
 });
