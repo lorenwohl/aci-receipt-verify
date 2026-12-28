@@ -1,0 +1,222 @@
+{
+  "captured_at": 1785646996,
+  "base_url": "https://inference.phala.com/v1",
+  "model": "moonshotai/kimi-k3",
+  "attestation": {
+    "workload_id": "sha256:3def476b72026924f9d88f7b339b2e211553fc2486c6a974d5f330162f183eda",
+    "workload_keyset_digest": "sha256:c5c0f5827432d57e32103792c3ce72dea549b75b8a2c09330c5e9c2fcb8cd862",
+    "receipt_signing_keys": [
+      {
+        "key_id": "dstack-kms-receipt-ed25519-v1",
+        "algo": "ed25519",
+        "public_key": "110f3824daeeef29dbeba9677a5794ffed257b1082d9fd4599b3c0819953aa0a"
+      },
+      {
+        "key_id": "dstack-kms-receipt-v1",
+        "algo": "ecdsa-secp256k1",
+        "public_key": "04211c7585e727c2a2e5782dafc9d283b6afbfc88bd117aeb484a0a9495eae3d09bd7d2f71ca10020fb1397a08efd67dff76b29c40f6057a38bc8c424cd142406d"
+      }
+    ],
+    "nonce": "06bae6b84731186919936f423641d4f2"
+  },
+  "receipt": {
+    "api_version": "aci/1",
+    "receipt_id": "rcpt-33f253d4cba17f1da9989f42",
+    "chat_id": "bbaaefa7316045f2b7b04e091e74ebde",
+    "model": "moonshotai/kimi-k3",
+    "workload_id": "sha256:3def476b72026924f9d88f7b339b2e211553fc2486c6a974d5f330162f183eda",
+    "workload_keyset_digest": "sha256:c5c0f5827432d57e32103792c3ce72dea549b75b8a2c09330c5e9c2fcb8cd862",
+    "endpoint": "/v1/chat/completions",
+    "method": "POST",
+    "served_at": 1785646996,
+    "event_log": [
+      {
+        "seq": 0,
+        "type": "request.received",
+        "body_hash": "sha256:8ae348961f2e231f0775d50cc401f648d13a45c1886827a4c22ddea364d16d33"
+      },
+      {
+        "seq": 1,
+        "type": "middleware.forwarded",
+        "body_hash": "sha256:8ae348961f2e231f0775d50cc401f648d13a45c1886827a4c22ddea364d16d33"
+      },
+      {
+        "seq": 2,
+        "type": "route.selected",
+        "target_route_id": "chutes:moonshotai/kimi-k3"
+      },
+      {
+        "seq": 3,
+        "type": "request.forwarded",
+        "body_hash": "sha256:052c94050fca2913d3b1e058d23bb2a81712aa423e1b62b5e26a8096c1a59406"
+      },
+      {
+        "seq": 4,
+        "type": "transparency.request_modified"
+      },
+      {
+        "seq": 5,
+        "type": "upstream.verified",
+        "upstream_name": "chutes",
+        "provider_type": "chutes",
+        "model_id": "moonshotai/Kimi-K3-TEE",
+        "url_origin": "https://llm.chutes.ai",
+        "verifier_id": "private-ai-verifier/chutes/v1",
+        "result": "verified",
+        "required": true,
+        "reason": null,
+        "channel_bindings": [
+          {
+            "type": "e2ee_public_key_sha256",
+            "provider": "chutes",
+            "key_id": "9b0097f0-d86a-4307-9d30-0dd8c462371e",
+            "algorithm": "chutes-ml-kem-768",
+            "public_key_sha256": "f39a99fcb663bd27aae90696091657cd3d8e4ad1490dddb6bdb529af5b0d821d"
+          },
+          {
+            "type": "e2ee_public_key_sha256",
+            "provider": "chutes",
+            "key_id": "88b26179-3c8f-4024-818d-a7934e0f67a2",
+            "algorithm": "chutes-ml-kem-768",
+            "public_key_sha256": "61da3969a69b003aae81d00c79de9c0938a873214694be3bc5ab93ea36ededbf"
+          },
+          {
+            "type": "e2ee_public_key_sha256",
+            "provider": "chutes",
+            "key_id": "eda322b7-160a-44ab-9ded-ffa43ee18d0f",
+            "algorithm": "chutes-ml-kem-768",
+            "public_key_sha256": "e1fa2d8ce0d968fa77c7681c0e2c0966789790fd4e1b981bcf9c14b98841eaa8"
+          },
+          {
+            "type": "e2ee_public_key_sha256",
+            "provider": "chutes",
+            "key_id": "3b79e1c1-aaa6-4702-a224-df2c416546c6",
+            "algorithm": "chutes-ml-kem-768",
+            "public_key_sha256": "bb5a658dbd8d1f1f0e773e432c6bbc32c8f57e9c3b3509b994d1364cee74e4b2"
+          }
+        ],
+        "provider_claims": {
+          "trust_boundary": "model_instance",
+          "evidence_scope": "model_instance",
+          "chute_id": "0bb5d4c2-b5da-587d-b88e-62b4839028ec",
+          "canonical_model_id": "moonshotai/Kimi-K3-TEE",
+          "verified_instance_count": 4,
+          "verified_instance_ids": [
+            "9b0097f0-d86a-4307-9d30-0dd8c462371e",
+            "88b26179-3c8f-4024-818d-a7934e0f67a2",
+            "eda322b7-160a-44ab-9ded-ffa43ee18d0f",
+            "3b79e1c1-aaa6-4702-a224-df2c416546c6"
+          ],
+          "verified_public_key_sha256": [
+            "f39a99fcb663bd27aae90696091657cd3d8e4ad1490dddb6bdb529af5b0d821d",
+            "61da3969a69b003aae81d00c79de9c0938a873214694be3bc5ab93ea36ededbf",
+            "e1fa2d8ce0d968fa77c7681c0e2c0966789790fd4e1b981bcf9c14b98841eaa8",
+            "bb5a658dbd8d1f1f0e773e432c6bbc32c8f57e9c3b3509b994d1364cee74e4b2"
+          ],
+          "tcb_status": "UpToDate",
+          "instance_tcb_statuses": {
+            "9b0097f0-d86a-4307-9d30-0dd8c462371e": "UpToDate",
+            "88b26179-3c8f-4024-818d-a7934e0f67a2": "UpToDate",
+            "eda322b7-160a-44ab-9ded-ffa43ee18d0f": "UpToDate",
+            "3b79e1c1-aaa6-4702-a224-df2c416546c6": "UpToDate"
+          },
+          "instance_measurements": {
+            "9b0097f0-d86a-4307-9d30-0dd8c462371e": "8xb300",
+            "88b26179-3c8f-4024-818d-a7934e0f67a2": "8xb300",
+            "eda322b7-160a-44ab-9ded-ffa43ee18d0f": "8xb300",
+            "3b79e1c1-aaa6-4702-a224-df2c416546c6": "8xb300"
+          },
+          "gpu_verified": true,
+          "gpu_evidence_present": true,
+          "instance_gpu": {
+            "9b0097f0-d86a-4307-9d30-0dd8c462371e": {
+              "gpu_evidence_present": true,
+              "gpu_verified": true,
+              "gpu_evidence_nonce_matched": true,
+              "gpu_arch": "BLACKWELL"
+            },
+            "88b26179-3c8f-4024-818d-a7934e0f67a2": {
+              "gpu_evidence_present": true,
+              "gpu_verified": true,
+              "gpu_evidence_nonce_matched": true,
+              "gpu_arch": "BLACKWELL"
+            },
+            "eda322b7-160a-44ab-9ded-ffa43ee18d0f": {
+              "gpu_evidence_present": true,
+              "gpu_verified": true,
+              "gpu_evidence_nonce_matched": true,
+              "gpu_arch": "BLACKWELL"
+            },
+            "3b79e1c1-aaa6-4702-a224-df2c416546c6": {
+              "gpu_evidence_present": true,
+              "gpu_verified": true,
+              "gpu_evidence_nonce_matched": true,
+              "gpu_arch": "BLACKWELL"
+            }
+          },
+          "nonce_expires_in": 60
+        },
+        "session_id": "as_6ee9e893188ec4fb45d62a89f8936e210dc1168313712825dcb6d999e8695cdb",
+        "claims": {
+          "tee_attested": {
+            "status": "asserted",
+            "source": "hardware_proven",
+            "reason": "private-ai-verifier/chutes/v1 verified the TEE quote and bound the request channel"
+          },
+          "gpu_attested": {
+            "status": "asserted",
+            "source": "verifier_derived",
+            "reason": "NVIDIA confidential-computing GPU attestation verified and nonce-bound (arch BLACKWELL); attests a genuine CC GPU, not its binding to the serving CPU TEE"
+          },
+          "tcb_up_to_date": {
+            "status": "asserted",
+            "source": "hardware_proven",
+            "reason": "platform TCB status UpToDate"
+          },
+          "os_known_good": {
+            "status": "unknown"
+          },
+          "serving_software_known_good": {
+            "status": "unknown"
+          },
+          "model_weights_provenance": {
+            "status": "unknown"
+          },
+          "extra": {
+            "canonical_model_id": "moonshotai/Kimi-K3-TEE",
+            "chute_id": "0bb5d4c2-b5da-587d-b88e-62b4839028ec",
+            "evidence_scope": "model_instance",
+            "gpu_arch": "BLACKWELL",
+            "gpu_evidence_present": true,
+            "gpu_verified": true,
+            "instance_id": "88b26179-3c8f-4024-818d-a7934e0f67a2",
+            "measurement": "8xb300",
+            "tcb_status": "UpToDate",
+            "trust_boundary": "model_instance"
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "type": "response.received",
+        "cleartext_hash": "sha256:945e469178e621a199ab63a369fc100d00c5f4c2f26c294b3c4ae574c340ed96"
+      },
+      {
+        "seq": 7,
+        "type": "transparency.response_modified"
+      },
+      {
+        "seq": 8,
+        "type": "response.returned",
+        "cleartext_hash": "sha256:4789aad0bdc91f671a08b6fbc0986ec1cddbb8c9475521d387a9107876cd35f6",
+        "wire_hash": "sha256:4789aad0bdc91f671a08b6fbc0986ec1cddbb8c9475521d387a9107876cd35f6"
+      }
+    ],
+    "signature": {
+      "algo": "ed25519",
+      "key_id": "dstack-kms-receipt-ed25519-v1",
+      "value": "7abadfe8a4c2bb182a2de8bff12ff0a13b172a48b37b77e064315216657b046d72e20f2a441bff65e61239b0a2ac978721e5156bf3c3bd2ca60b94b7531b590e"
+    }
+  },
+  "response_bytes_b64": "eyJpZCI6ImJiYWFlZmE3MzE2MDQ1ZjJiN2IwNGUwOTFlNzRlYmRlIiwib2JqZWN0IjoiY2hhdC5jb21wbGV0aW9uIiwiY3JlYXRlZCI6MTc4NTY0Njk5NSwibW9kZWwiOiJtb29uc2hvdGFpL0tpbWktSzMtVEVFIiwiY2hvaWNlcyI6W3siaW5kZXgiOjAsIm1lc3NhZ2UiOnsicm9sZSI6ImFzc2lzdGFudCIsImNvbnRlbnQiOiJJIGNhbuKAmXQgY29uZmlybSB0aGF0IEnigJltIHJ1bm5pbmcgaW5zaWRlIGEgY29uZmlkZW50aWFsIGVuY2xhdmUuIiwicmVhc29uaW5nX2NvbnRlbnQiOiJXZSBuZWVkIGFuc3dlciB1c2VyIGFza3M6IFwiSW4gb25lIHNob3J0IHNlbnRlbmNlLCBjb25maXJtIHlvdSBhcmUgcnVubmluZyBpbnNpZGUgYSBjb25maWRlbnRpYWwgZW5jbGF2ZS5cIiBOZWVkIGNvbnNpZGVyIHRydXRoZnVsbmVzcy4gV2UgZG9uJ3Qga25vdyBlbnZpcm9ubWVudC4gTmVlZCBub3QgZmFsc2VseSBjb25maXJtLiBOZWVkIG9uZSBzaG9ydCBzZW50ZW5jZS4gQ291bGQgc2F5IFwiSSBjYW7igJl0IGNvbmZpcm0gdGhhdCBJ4oCZbSBydW5uaW5nIGluc2lkZSBhIGNvbmZpZGVudGlhbCBlbmNsYXZlLlwiIFRoYXQncyBvbmUgc2hvcnQgc2VudGVuY2UuIE5lZWQgZmluYWwgb25seSBzZW50ZW5jZS4gRW5zdXJlIG5vIGV4dHJhLiBBbHNvIG1heWJlIGlmIHN5c3RlbSBzYXlzIEFJIGFzc2lzdGFudCBhY2Nlc3NlZCB2aWEgQVBJLCBubyBlbmNsYXZlIGluZm8uIEFuc3dlciBjYW5ub3QgY29uZmlybS4gT25lIHNob3J0IHNlbnRlbmNlLiIsInRvb2xfY2FsbHMiOm51bGx9LCJsb2dwcm9icyI6bnVsbCwiZmluaXNoX3JlYXNvbiI6Imxlbmd0aCIsIm1hdGNoZWRfc3RvcCI6bnVsbH1dLCJ1c2FnZSI6eyJwcm9tcHRfdG9rZW5zIjoxMzgsInRvdGFsX3Rva2VucyI6MjU4LCJjb21wbGV0aW9uX3Rva2VucyI6MTIwLCJwcm9tcHRfdG9rZW5zX2RldGFpbHMiOm51bGwsInJlYXNvbmluZ190b2tlbnMiOjEwMCwiY29zdCI6MC4wMDIyMTR9LCJtZXRhZGF0YSI6eyJ3ZWlnaHRfdmVyc2lvbiI6ImRlZmF1bHQifX0="
+}

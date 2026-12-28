@@ -1,0 +1,28 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: { python-version: ["3.10", "3.11", "3.12", "3.13"] }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: ${{ matrix.python-version }} }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: pip install cryptography pytest
+      - run: pytest -q
+      - run: python3 verify.py --demo-tamper
+  node:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: { node-version: ["20", "22"] }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with: { node-version: ${{ matrix.node-version }} }
+      - run: node --test tests/verify.test.mjs
+      - run: node ./verify.mjs --demo-tamper

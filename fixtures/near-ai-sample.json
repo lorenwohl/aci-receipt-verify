@@ -1,0 +1,10 @@
+{
+  "format": "near_ai",
+  "receipt_id": "near-0001",
+  "request_body_b64": "eyJtb2RlbCI6Im5lYXItYWktdGVzdCIsIm1lc3NhZ2VzIjpbeyJyb2xlIjoidXNlciIsImNvbnRlbnQiOiJTYXkgaGVsbG8ifV19",
+  "response_body_b64": "eyJpZCI6Im5lYXItMSIsImNob2ljZXMiOlt7Im1lc3NhZ2UiOnsicm9sZSI6ImFzc2lzdGFudCIsImNvbnRlbnQiOiJIZWxsbyBmcm9tIHRoZSBlbmNsYXZlLiJ9fV19",
+  "text": "b5ca050560764690f89fd50abb89d6994723412b3dfd92910ad9d5af43419c12:bafe5f04ca064d1bc4887108df7b344ff5f5eced2f95fcc344e0a9bd81d3a947",
+  "signature": "16cdb9b3824d43e9d88872a80a6fada8e61d612ee22dfdcc49192124788eee58f7734184e6c5cfcfb56af9ed87e5d8ae16d943ce25c9971a015d76fed25ec406",
+  "signing_public_key_hex": "6598613910fc3dac3d82977560908e8b45d16e395700afc23f361d2aea85a218",
+  "signing_algo": "ed25519"
+}

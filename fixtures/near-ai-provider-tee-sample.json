@@ -1,0 +1,12 @@
+{
+  "format": "near_ai",
+  "receipt_id": "near-0002",
+  "model_id": "deepseek-ai/DeepSeek-V3.1",
+  "signature_kind": "provider_tee",
+  "request_body_b64": "eyJtb2RlbCI6Im5lYXItYWktdGVzdCIsIm1lc3NhZ2VzIjpbeyJyb2xlIjoidXNlciIsImNvbnRlbnQiOiJTYXkgaGVsbG8ifV19",
+  "response_body_b64": "eyJpZCI6Im5lYXItMSIsImNob2ljZXMiOlt7Im1lc3NhZ2UiOnsicm9sZSI6ImFzc2lzdGFudCIsImNvbnRlbnQiOiJIZWxsbyBmcm9tIHRoZSBlbmNsYXZlLiJ9fV19",
+  "text": "deepseek-ai/DeepSeek-V3.1:b5ca050560764690f89fd50abb89d6994723412b3dfd92910ad9d5af43419c12:bafe5f04ca064d1bc4887108df7b344ff5f5eced2f95fcc344e0a9bd81d3a947",
+  "signature": "4d2a351e4ed3741e2682c7d6bc39de9a25611909f0f66af681c2d48028bb188608fa11557639e5bddab85dedef3287bdda39de87147751b32c81b08c99795e04",
+  "signing_address": "14939ed0368526540f7f01edba6a0b5bea9b61d087154cd5616986ed9cdce769",
+  "signing_algo": "ed25519"
+}

@@ -1,0 +1,94 @@
+{
+  "model": "test/model",
+  "captured_at": 1700000000,
+  "attestation": {
+    "workload_id": "sha256:b241d863f27325ba2081d9362c55880cdaac5fd629435c8a420bd134f4b7b3a6",
+    "workload_keyset_digest": "sha256:160d0c95ceba09ee266b1b2ffb3c09661057f3de5cd57ef83d63b85bfc95d00d",
+    "workload_keyset": {
+      "keys": [
+        {
+          "key_id": "dstack-kms-receipt-ed25519-v1",
+          "algo": "ed25519",
+          "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+        }
+      ],
+      "version": 1
+    },
+    "receipt_signing_keys": [
+      {
+        "key_id": "dstack-kms-receipt-ed25519-v1",
+        "algo": "ed25519",
+        "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+      }
+    ],
+    "nonce": "00000000000000000000000000000000",
+    "app_compose": "{\n  \"docker_compose_file\": \"services:\\n  gateway:\\n    image: ghcr.io/dstack-tee/gateway@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\\n    ports:\\n      - '8080:8080'\\n\",\n  \"init_script\": \"\",\n  \"kms_enabled\": true,\n  \"local_key_provider_enabled\": false,\n  \"pre_launch_script\": \"\",\n  \"public_logs\": false\n}",
+    "mr_config_id": "01b1c4161995e84ab98820aad11e142325e1d6229b4452e3957f63e1977de867ff000000000000000000000000000000",
+    "event_log": [
+      {
+        "imr": 3,
+        "event_type": 0,
+        "event": "compose-hash",
+        "event_payload": "b1c4161995e84ab98820aad11e142325e1d6229b4452e3957f63e1977de867ff",
+        "digest": "93aa50d603be2d6dc603ea0feed9159da2d76126e719b7fffa16bc4a14a727c9ad07702a0582ae8d9a96d3c7ef6e0748"
+      },
+      {
+        "imr": 3,
+        "event_type": 1,
+        "event": "config",
+        "event_payload": "00ff",
+        "digest": "3dfee678557ecac9127534432c7cbed94dfad786243405ac2763acb23241d0dffb75ea029d6522e4b847d98305cfd2da"
+      },
+      {
+        "imr": 3,
+        "event_type": 2,
+        "event": "kernel",
+        "event_payload": "112233",
+        "digest": "0800852fdc367cd6d052daf045d0439ef66960fb9fc5d85ae552e4aa0eaa63b6c10b79708e4078a90ce89e201c92a2cf"
+      },
+      {
+        "imr": 0,
+        "event_type": 0,
+        "event": "other",
+        "event_payload": "",
+        "digest": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ],
+    "rtmr3": "8b244dc411dc79991b5326e2313088b70f78dede18c63d3d5792161aa6ae84ffd5fdfdb8a8d52ebe0fdf9a3f95639390"
+  },
+  "receipt": {
+    "api_version": "aci/1",
+    "receipt_id": "rcpt-dstack-compose-test",
+    "chat_id": "chat-dstack-test",
+    "model": "test/model",
+    "workload_id": "sha256:b241d863f27325ba2081d9362c55880cdaac5fd629435c8a420bd134f4b7b3a6",
+    "workload_keyset_digest": "sha256:160d0c95ceba09ee266b1b2ffb3c09661057f3de5cd57ef83d63b85bfc95d00d",
+    "endpoint": "/v1/chat/completions",
+    "method": "POST",
+    "served_at": 1700000000,
+    "event_log": [
+      {
+        "seq": 0,
+        "type": "request.received",
+        "body_hash": "sha256:f7f000b196622ba5656f03645409d879e1b1666f3ccf142bbbd9b6bfc2a30a77"
+      },
+      {
+        "seq": 1,
+        "type": "response.returned",
+        "wire_hash": "sha256:b5a7d3d22d564a4e4e2e50b266ea982b3548eed4a3c075b44f53cf2a5d114d9c"
+      },
+      {
+        "seq": 2,
+        "type": "upstream.verified",
+        "result": "verified"
+      }
+    ],
+    "signature": {
+      "algo": "ed25519",
+      "key_id": "dstack-kms-receipt-ed25519-v1",
+      "value": "84f91b5bc909bc0dbd921deb8fcad9bfff50cc34843c3574a83ba24f7f7e57d4b34475853f5d1f1882e4f099ae1dc126ad030fd5bfefcacc6740b348762d3402"
+    }
+  },
+  "request_bytes_b64": "eyJtb2RlbCI6InRlc3QvbW9kZWwiLCJtZXNzYWdlcyI6W3sicm9sZSI6InVzZXIiLCJjb250ZW50IjoiaGVsbG8ifV19",
+  "response_bytes_b64": "eyJpZCI6ImNoYXRjbXBsLXRlc3QiLCJjaG9pY2VzIjpbeyJtZXNzYWdlIjp7InJvbGUiOiJhc3Npc3RhbnQiLCJjb250ZW50IjoiaGkifX1dfQ=="
+}
