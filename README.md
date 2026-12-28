@@ -185,4 +185,6 @@ Both engines reproduce those exact bytes.
 
 ## License
 
+Run `python3 scripts/verify_claims.py` to re-derive every claim in this README (zero npm dependencies, Python/Node parity across all 4 fixtures, 9-variant Tamper Museum, and both test suites).
+
 MIT.
