@@ -4,6 +4,7 @@
 import { openSync, fstatSync, readSync, closeSync, constants as fsConstants, realpathSync } from "node:fs";
 import { createHash, createPublicKey, verify as cryptoVerify, webcrypto } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { verifyTdxQuoteNative } from "./dcap.mjs";
 
 const subtle = (globalThis.crypto && globalThis.crypto.subtle) ? globalThis.crypto.subtle : webcrypto.subtle;
 export const MAX_BUNDLE_BYTES = 10 * 1024 * 1024;
@@ -537,8 +538,81 @@ function checkReportDataBinding(parsedQuote, keysetDigest, nonce, ev = null, att
   return true;
 }
 
+function validPinKey(v) {
+  return typeof v === "string" && v.length === 64 && HEX_RE.test(v);
+}
+
+function verifyDcapOffline(rawQuote, collateralPath = undefined, atEpoch = undefined, collateralText = undefined) {
+  let colStr = collateralText;
+  if (colStr === undefined || colStr === null) {
+    if (!collateralPath) throw new Error("--collateral <path> is required for offline --verify-quote");
+    try { colStr = readBundleBytes(collateralPath).toString("utf8"); } catch { return [false, null]; }
+  }
+  let q;
+  if (rawQuote instanceof Uint8Array) q = Buffer.from(rawQuote);
+  else {
+    const h = strip0x(rawQuote);
+    if (!h) return [false, null];
+    q = Buffer.from(h, "hex");
+  }
+  try {
+    const res = verifyTdxQuoteNative(q, colStr, atEpoch);
+    const ok = GUARDRAIL_TCB.has(res.tcb_status) && Array.isArray(res.advisory_ids) && res.advisory_ids.length === 0;
+    return [ok, res];
+  } catch {
+    return [false, null];
+  }
+}
+
+function checkTlsSpkiBinding(ev, pinTlsSpki, targetHost = undefined) {
+  if (!validPinKey(pinTlsSpki) || !isPlainObj(ev)) return false;
+  const tb = ev.downstream_tls_binding;
+  if (!isPlainObj(tb)) return false;
+  if (!validPinKey(tb.spki_sha256) || tb.spki_sha256.toLowerCase() !== pinTlsSpki.toLowerCase()) return false;
+  if (targetHost !== undefined && targetHost !== null) {
+    if (typeof tb.domain !== "string" || tb.domain.trim().toLowerCase() !== targetHost.trim().toLowerCase()) return false;
+  }
+  return true;
+}
+
+function checkKeyCustodyConsistent(ev, att) {
+  const kc = isPlainObj(ev) ? ev.key_custody : null;
+  const ks = isPlainObj(att) ? att.workload_keyset : null;
+  if (!isPlainObj(kc) || !isPlainObj(ks)) return false;
+  if (!Array.isArray(kc.keys) || !Array.isArray(ks.receipt_signing_keys)) return false;
+  const kcRcpt = kc.keys.filter((k) => isPlainObj(k) && k.role === "receipt" && validPinKey(k.public_key)).map((k) => k.public_key.toLowerCase());
+  const ksEntries = ks.receipt_signing_keys.filter((k) => isPlainObj(k) && k.algo === "ed25519" && isNonEmptyStr(k.key_id) && validPinKey(k.public_key));
+  if (ksEntries.length !== ks.receipt_signing_keys.length) return false;
+  const ksIds = ksEntries.map((k) => k.key_id);
+  const ksRcpt = ksEntries.map((k) => k.public_key.toLowerCase());
+  if (new Set(ksIds).size !== ksIds.length || new Set(ksRcpt).size !== ksRcpt.length) return false;
+  if (new Set(kcRcpt).size !== kcRcpt.length) return false;
+  const ksSet = new Set(ksRcpt);
+  return kcRcpt.length > 0 && kcRcpt.length === ksRcpt.length && kcRcpt.every((pk) => ksSet.has(pk));
+}
+
+function buildAppraisal(parsedQuote, mrConfigVersion = null, ev = null, dcapInfo = null) {
+  if (!isPlainObj(parsedQuote) && !dcapInfo) return null;
+  const out = {};
+  if (isPlainObj(parsedQuote)) {
+    out.quote_version = parsedQuote.version;
+    out.mr_td = parsedQuote.mr_td;
+    out.mr_config_id_version = mrConfigVersion;
+    out.rtmr0 = parsedQuote.rtmr0;
+    out.rtmr1 = parsedQuote.rtmr1;
+    out.rtmr2 = parsedQuote.rtmr2;
+    out.rtmr3 = parsedQuote.rtmr3;
+  }
+  if (isPlainObj(ev) && isPlainObj(ev.downstream_tls_binding) && validPinKey(ev.downstream_tls_binding.spki_sha256)) {
+    out.tls_spki_sha256 = ev.downstream_tls_binding.spki_sha256.toLowerCase();
+  }
+  if (dcapInfo) out.dcap = dcapInfo;
+  return Object.keys(out).length ? out : null;
+}
+
 async function verifyPhalaAttestation(bundle, { nonce = undefined, hostname = undefined, pinBootRegisters = undefined,
-  pinKeyset = undefined, allowedPublishers = null } = {}) {
+  pinKeyset = undefined, pinTlsSpki = undefined, allowedPublishers = null,
+  verifyQuote = false, collateralPath = undefined, collateralText = undefined, atEpoch = undefined } = {}) {
   const isWrapped = bundle.format === "phala_aci_attestation";
   const report = isWrapped ? bundle.report : bundle;
   const att = report.attestation;
@@ -569,20 +643,42 @@ async function verifyPhalaAttestation(bundle, { nonce = undefined, hostname = un
   const [text, parsedCompose] = composeTextAndObj(ev);
   const [rtmr3Ok, eventsByName] = parsedQuote ? replayRtmr3(ev.event_log, parsedQuote.rtmr3, text) : [false, {}];
   checks.rtmr3_replay = rtmr3Ok;
-  checks.mr_config_id = !!(parsedQuote && mrConfigIdOk(parsedQuote.mr_config_id, text, parsedCompose, rtmr3Ok, eventsByName));
+  const mrOk = !!(parsedQuote && mrConfigIdOk(parsedQuote.mr_config_id, text, parsedCompose, rtmr3Ok, eventsByName));
+  checks.mr_config_id = mrOk;
+  let mrVer = null;
+  if (mrOk && parsedQuote) {
+    mrVer = parsedQuote.mr_config_id.startsWith("01") ? "v1" : (parsedQuote.mr_config_id.startsWith("03") ? "v3" : null);
+  }
   checks.compose_policy = !!parsedQuote && composePolicyOk(parsedCompose, allowedPublishers);
 
   const targetHost = hostname !== undefined ? hostname : (isWrapped ? bundle.hostname : undefined);
   if (targetHost !== undefined && targetHost !== null) {
     checks.hostname_tee_policy = !!parsedQuote && hostnameTeePolicyOk(parsedCompose, targetHost);
   }
+  if ("key_custody" in ev && ev.key_custody !== null && ev.key_custody !== undefined) {
+    checks.key_custody_consistent = !!parsedQuote && checkKeyCustodyConsistent(ev, att);
+  }
+  if (pinTlsSpki !== undefined) {
+    checks.pinned_tls_spki = !!parsedQuote && checkTlsSpkiBinding(ev, pinTlsSpki, targetHost);
+  }
   if (pinBootRegisters !== undefined) checks.pinned_boot_registers = checkBootRegisters(parsedQuote, pinBootRegisters);
   if (pinKeyset !== undefined) checks.pinned_keyset = !!(isNonEmptyStr(pinKeyset) && kd === pinKeyset);
-  return checks;
+  let dcapInfo = null;
+  if (verifyQuote) {
+    if (parsedQuote) {
+      const [dcapOk, info] = verifyDcapOffline(ev.quote, collateralPath, atEpoch, collateralText);
+      checks.dcap_quote = dcapOk;
+      dcapInfo = info;
+    } else checks.dcap_quote = false;
+  }
+  const appraisal = buildAppraisal(parsedQuote, mrVer, ev, dcapInfo);
+  return [checks, appraisal];
 }
 
 async function verifyPhala(bundle, { requireComposePolicy = false, allowedPublishers = null,
-  nonce = undefined, hostname = undefined, pinBootRegisters = undefined } = {}) {
+  nonce = undefined, hostname = undefined, pinBootRegisters = undefined, pinTlsSpki = undefined,
+  verifyQuote = false, collateralPath = undefined, collateralText = undefined, atEpoch = undefined,
+  attestationBundle = undefined } = {}) {
   const att = bundle.attestation, receipt = bundle.receipt;
   if (!isPlainObj(att) || !isPlainObj(receipt)) throw new Error("attestation and receipt must be JSON objects");
   const responseBytes = strictB64(bundle.response_bytes_b64);
@@ -615,6 +711,36 @@ async function verifyPhala(bundle, { requireComposePolicy = false, allowedPublis
     try { checks.keyset_digest = ("sha256:" + cryptoSha256Hex(canonicalJson(att.workload_keyset))) === att.workload_keyset_digest; }
     catch { checks.keyset_digest = false; }
   }
+  if (attestationBundle !== undefined && attestationBundle !== null) {
+    let attFmt = null;
+    try { attFmt = detectFormat(attestationBundle); } catch {}
+    if (attFmt !== "phala_aci_attestation") {
+      checks.attestation_verified = false;
+      checks.receipt_bound_to_attestation = false;
+      return [checks, null];
+    }
+    const [attChecks, attAppraisal] = await verifyPhalaAttestation(attestationBundle, {
+      nonce, hostname, pinBootRegisters, pinTlsSpki, allowedPublishers,
+      verifyQuote, collateralPath, collateralText, atEpoch,
+    });
+    checks.attestation_verified = !!Object.keys(attChecks).length && Object.values(attChecks).every(Boolean);
+    const attRep = attestationBundle.format === "phala_aci_attestation" ? attestationBundle.report : attestationBundle;
+    const attKdBound = attRep.workload_keyset_digest;
+    const attKs = attRep.attestation?.workload_keyset;
+    const attRsKeys = Array.isArray(attKs?.receipt_signing_keys) ? attKs.receipt_signing_keys : [];
+    const attRsIds = attRsKeys.filter((k) => isPlainObj(k) && isNonEmptyStr(k.key_id)).map((k) => k.key_id);
+    const dupAttKeyId = new Set(attRsIds).size !== attRsIds.length;
+    const boundMatches = attRsKeys.filter((k) => isPlainObj(k) && k.key_id === sig.key_id && k.algo === "ed25519" && validPinKey(k.public_key));
+    const boundKey = (!dupAttKeyId && boundMatches.length === 1) ? boundMatches[0] : null;
+    const rcptSigningBytes = canonicalJson({ ...receipt, signature: Object.fromEntries(Object.entries(sig).filter(([k]) => k !== "value")) });
+    checks.receipt_bound_to_attestation = !!(
+      checks.attestation_verified && checks.signature
+      && isNonEmptyStr(attKdBound) && receipt.workload_keyset_digest === attKdBound
+      && boundKey && key && boundKey.public_key.toLowerCase() === String(key.public_key ?? "").toLowerCase()
+      && await ed25519Verify(boundKey.public_key, sig.value, rcptSigningBytes)
+    );
+    return [checks, attAppraisal];
+  }
   const ev = isPlainObj(att.evidence) ? att.evidence : {};
   const rawQuote = "quote" in ev ? ev.quote : att.quote;
   let parsedQuote = null;
@@ -627,19 +753,34 @@ async function verifyPhala(bundle, { requireComposePolicy = false, allowedPublis
 
   const composeContainer = ("app_compose" in ev || "event_log" in ev) ? ev : att;
   const hasCompose = "app_compose" in composeContainer || "event_log" in composeContainer;
+  let mrVer = null;
   if (hasCompose || requireComposePolicy) {
     const [text, parsed] = hasCompose ? composeTextAndObj(composeContainer) : [null, null];
     const rtmr3Target = parsedQuote ? parsedQuote.rtmr3 : composeContainer.rtmr3;
     const mrConfigTarget = parsedQuote ? parsedQuote.mr_config_id : composeContainer.mr_config_id;
     const [rtmr3Ok, eventsByName] = hasCompose ? replayRtmr3(composeContainer.event_log, rtmr3Target, text) : [false, {}];
-    checks.mr_config_id = hasCompose && mrConfigIdOk(mrConfigTarget, text, parsed, rtmr3Ok, eventsByName);
+    const mrOk = hasCompose && mrConfigIdOk(mrConfigTarget, text, parsed, rtmr3Ok, eventsByName);
+    checks.mr_config_id = mrOk;
+    if (mrOk && typeof mrConfigTarget === "string") {
+      mrVer = mrConfigTarget.toLowerCase().startsWith("01") ? "v1" : (mrConfigTarget.toLowerCase().startsWith("03") ? "v3" : null);
+    }
     checks.rtmr3_replay = rtmr3Ok;
     checks.compose_policy = hasCompose && composePolicyOk(parsed, allowedPublishers);
     if (hostname !== undefined) checks.hostname_tee_policy = hasCompose && hostnameTeePolicyOk(parsed, hostname);
   } else if (hostname !== undefined) checks.hostname_tee_policy = false;
 
+  if (pinTlsSpki !== undefined) checks.pinned_tls_spki = !!parsedQuote && checkTlsSpkiBinding(ev, pinTlsSpki, hostname);
   if (pinBootRegisters !== undefined) checks.pinned_boot_registers = checkBootRegisters(parsedQuote, pinBootRegisters);
-  return checks;
+  let dcapInfo = null;
+  if (verifyQuote) {
+    if (parsedQuote && rawQuote !== undefined && rawQuote !== null) {
+      const [dcapOk, info] = verifyDcapOffline(rawQuote, collateralPath, atEpoch, collateralText);
+      checks.dcap_quote = dcapOk;
+      dcapInfo = info;
+    } else checks.dcap_quote = false;
+  }
+  const appraisal = buildAppraisal(parsedQuote, mrVer, ev, dcapInfo);
+  return [checks, appraisal];
 }
 
 function nearAiResolvedKey(bundle) {
@@ -697,24 +838,44 @@ function applyPins(checks, fmt, bundle, { pinKey, pinKeyset } = {}) {
   return checks;
 }
 
-export async function verify(bundle, { pinKey, pinKeyset, requireComposePolicy = false, allowedPublishers = null,
-  nonce = undefined, hostname = undefined, pinBootRegisters = undefined } = {}) {
+export async function verifyDetailed(bundle, { pinKey, pinKeyset, requireComposePolicy = false, allowedPublishers = null,
+  nonce = undefined, hostname = undefined, pinBootRegisters = undefined, pinTlsSpki = undefined,
+  verifyQuote = false, collateralPath = undefined, collateralText = undefined, atEpoch = undefined,
+  attestationBundle = undefined } = {}) {
   const fmt = detectFormat(bundle);
   if (fmt === "phala_aci_attestation") {
-    const checks = await verifyPhalaAttestation(bundle, { nonce, hostname, pinBootRegisters, pinKeyset, allowedPublishers });
+    const [checks, appraisal] = await verifyPhalaAttestation(bundle, {
+      nonce, hostname, pinBootRegisters, pinKeyset, pinTlsSpki, allowedPublishers,
+      verifyQuote, collateralPath, collateralText, atEpoch,
+    });
     if (pinKey !== undefined) checks.pinned_key = false;
-    return checks;
+    return [checks, appraisal];
   }
-  const checks = fmt === "phala_aci"
-    ? await verifyPhala(bundle, { requireComposePolicy, allowedPublishers, nonce, hostname, pinBootRegisters })
-    : await verifyNearAi(bundle);
-  if (fmt !== "phala_aci") {
+  let checks, appraisal = null;
+  if (fmt === "phala_aci") {
+    [checks, appraisal] = await verifyPhala(bundle, {
+      requireComposePolicy, allowedPublishers, nonce, hostname, pinBootRegisters, pinTlsSpki,
+      verifyQuote, collateralPath, collateralText, atEpoch, attestationBundle,
+    });
+  } else {
+    checks = await verifyNearAi(bundle);
     if (requireComposePolicy) checks.compose_policy = false;
     if (nonce !== undefined) checks.report_data_binding = false;
     if (hostname !== undefined) checks.hostname_tee_policy = false;
     if (pinBootRegisters !== undefined) checks.pinned_boot_registers = false;
+    if (pinTlsSpki !== undefined) checks.pinned_tls_spki = false;
+    if (verifyQuote) checks.dcap_quote = false;
+    if (attestationBundle !== undefined && attestationBundle !== null) {
+      checks.attestation_verified = false;
+      checks.receipt_bound_to_attestation = false;
+    }
   }
-  return applyPins(checks, fmt, bundle, { pinKey, pinKeyset });
+  return [applyPins(checks, fmt, bundle, { pinKey, pinKeyset }), appraisal];
+}
+
+export async function verify(bundle, opts = {}) {
+  const [checks] = await verifyDetailed(bundle, opts);
+  return checks;
 }
 
 // ------------------------------------------------ ADR-0081 signed pin bundles
@@ -904,6 +1065,44 @@ function* tdxTamperVariants(base) {
   yield ["hostname in allow_non_tee_domains", b, {}];
 }
 
+function* dcapTamperVariants(base, colText) {
+  const epoch = Math.trunc(base.captured_at);
+  let b = structuredClone(base);
+  let q = Buffer.from(strip0x(b.report.attestation.evidence.quote), "hex");
+  q[636 + 10] ^= 0x01;
+  b.report.attestation.evidence.quote = "0x" + q.toString("hex");
+  yield ["DCAP forged quote ECDSA sig", b, { verifyQuote: true, collateralText: colText, atEpoch: epoch }];
+
+  b = structuredClone(base);
+  q = Buffer.from(strip0x(b.report.attestation.evidence.quote), "hex");
+  q[636 + 134 + 384 + 10] ^= 0x01;
+  b.report.attestation.evidence.quote = "0x" + q.toString("hex");
+  yield ["DCAP forged QE report ECDSA sig", b, { verifyQuote: true, collateralText: colText, atEpoch: epoch }];
+
+  b = structuredClone(base);
+  q = Buffer.from(strip0x(b.report.attestation.evidence.quote), "hex");
+  q[636 + 134 + 450] ^= 0x01;
+  b.report.attestation.evidence.quote = "0x" + q.toString("hex");
+  yield ["DCAP broken QE report binding", b, { verifyQuote: true, collateralText: colText, atEpoch: epoch }];
+
+  b = structuredClone(base);
+  q = Buffer.from(strip0x(b.report.attestation.evidence.quote), "hex");
+  const pemStart = q.lastIndexOf(Buffer.from("-----BEGIN CERTIFICATE-----"));
+  q[pemStart + 40] ^= 0x01;
+  b.report.attestation.evidence.quote = "0x" + q.toString("hex");
+  const colNoPck = JSON.parse(colText);
+  colNoPck.pck_certificate_chain = "";
+  yield ["DCAP substituted PCK Root CA", b, { verifyQuote: true, collateralText: JSON.stringify(colNoPck), atEpoch: epoch }];
+
+  b = structuredClone(base);
+  const colObj = JSON.parse(colText);
+  colObj.tcb_info = colObj.tcb_info.replace('"UpToDate"', '"SWHardeningNeeded"');
+  yield ["DCAP tampered Intel TCB Info", b, { verifyQuote: true, collateralText: JSON.stringify(colObj), atEpoch: epoch }];
+
+  b = structuredClone(base);
+  yield ["DCAP expired collateral epoch", b, { verifyQuote: true, collateralText: colText, atEpoch: epoch + 45 * 86400 }];
+}
+
 async function demoTamper() {
   const base = loadFixtureJson("sample-receipt.json");
   let intact = {}; try { intact = await verify(base); } catch {}
@@ -927,9 +1126,10 @@ async function demoTamper() {
     allCaught = allCaught && caught; rows.push([name, checks, caught]);
   }
   const tbase = loadFixtureJson("fixtures/phala-tdx-attestation-sample.json");
-  let tintact = {}; try { tintact = await verify(tbase); } catch {}
+  const colText = loadFixtureBytes("fixtures/phala-tdx-collateral-sample.json").toString("utf8");
+  let tintact = {}; try { tintact = await verify(tbase, { verifyQuote: true, collateralText: colText, atEpoch: Math.trunc(tbase.captured_at) }); } catch {}
   const tok = !!Object.keys(tintact).length && Object.values(tintact).every(Boolean);
-  allCaught = allCaught && tok; rows.push(["intact real Phala TDX quote", tintact, tok]);
+  allCaught = allCaught && tok; rows.push(["intact real Phala TDX + DCAP", tintact, tok]);
   for (const [name, mutated, kw] of tdxTamperVariants(tbase)) {
     let checks = {}, caught = false;
     try { checks = await verify(mutated, kw); caught = !!Object.keys(checks).length && !Object.values(checks).every(Boolean); }
@@ -945,7 +1145,14 @@ async function demoTamper() {
   const rbCaught = !!Object.keys(pbRb).length && !Object.values(pbRb).every(Boolean);
   allCaught = allCaught && rbCaught; rows.push(["pin-bundle rollback rejected", pbRb, rbCaught]);
 
-  console.log("Tamper Museum - receipts + dstack compose + real Phala TDX quote + signed pin bundle");
+  for (const [name, mutated, kw] of dcapTamperVariants(tbase, colText)) {
+    let checks = {}, caught = false;
+    try { checks = await verify(mutated, kw); caught = !!Object.keys(checks).length && !Object.values(checks).every(Boolean); }
+    catch { caught = true; }
+    allCaught = allCaught && caught; rows.push([name, checks, caught]);
+  }
+
+  console.log("Tamper Museum - receipts + dstack compose + real Phala TDX + native DCAP + signed pin bundle");
   console.log(`  ${"variant".padEnd(35)} ${"result".padEnd(14)} caught?`);
   for (const [name, checks, ok] of rows) {
     const verifiedRow = !!Object.keys(checks).length && Object.values(checks).every(Boolean);
@@ -953,7 +1160,7 @@ async function demoTamper() {
     const detail = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k).join(", ") || "all checks pass";
     console.log(`  ${name.padEnd(35)} ${label.padEnd(14)} ${ok ? "PASS" : "FAIL"}  (${detail})`);
   }
-  console.log(`\n${allCaught ? "PASS" : "FAIL"} - intact samples ${allCaught ? "pass" : "FAIL"}; all 14 tampered variants ${allCaught ? "caught" : "NOT ALL CAUGHT"}`);
+  console.log(`\n${allCaught ? "PASS" : "FAIL"} - intact samples ${allCaught ? "pass" : "FAIL"}; all 20 tampered variants ${allCaught ? "caught" : "NOT ALL CAUGHT"}`);
   return allCaught ? 0 : 1;
 }
 
@@ -967,8 +1174,9 @@ if (isMain) {
   const fail = (msg) => { console.error(`verify.mjs: error: ${msg}`); process.exit(2); };
   const opts = {
     json: false, demoTamper: false, pinKey: undefined, pinKeyset: undefined,
-    pinBootRegisters: undefined, nonce: undefined, hostname: undefined,
-    requireComposePolicy: false, allowedPublishers: [],
+    pinBootRegisters: undefined, pinTlsSpki: undefined, nonce: undefined, hostname: undefined,
+    attestation: undefined, requireComposePolicy: false, allowedPublishers: [],
+    verifyQuote: false, collateral: undefined, atEpoch: undefined, dcapEngine: "native",
     verifyPins: false, signerKey: undefined, minSeq: 0,
   };
   let path;
@@ -984,19 +1192,33 @@ if (isMain) {
     if (a === "--json") opts.json = true;
     else if (a === "--demo-tamper") opts.demoTamper = true;
     else if (a === "--require-compose-policy") opts.requireComposePolicy = true;
+    else if (a === "--verify-quote") opts.verifyQuote = true;
     else if (a === "--verify-pins") opts.verifyPins = true;
-    else if (a === "--verify-quote" || a === "--collateral" || a === "--at-epoch")
-      fail(`${a} requires Python verify.py with optional dcap-qvl (Intel DCAP verification is not implemented in zero-dep Node)`);
     else if (a === "-h" || a === "--help") {
-      console.log("Usage: node verify.mjs [--json] [--pin-key <hex>] [--pin-keyset <sha256:...>] [--pin-boot-registers <mrtd:r0:r1:r2>] [--nonce <hex>] [--hostname <host>] [--require-compose-policy] [--allow-publisher <prefix>] [path]\n       node verify.mjs --verify-pins --signer-key <64-hex> [--min-seq N] <bundle.json>\n       node verify.mjs --demo-tamper");
+      console.log("Usage: node verify.mjs [--json] [--verify-quote --collateral <path> [--at-epoch N]] [--pin-key <hex>] [--pin-keyset <sha256:...>] [--pin-boot-registers <mrtd:r0:r1:r2>] [--pin-tls-spki <64-hex>] [--nonce <hex>] [--hostname <host>] [--attestation <path>] [--require-compose-policy] [--allow-publisher <prefix>] [path]\n       node verify.mjs --verify-pins --signer-key <64-hex> [--min-seq N] <bundle.json>\n       node verify.mjs --demo-tamper");
       process.exit(0);
     }
     else if (a === "--allow-publisher") { opts.allowedPublishers.push(takeVal(a, i)); i++; }
     else if (a === "--pin-key") { opts.pinKey = takeVal(a, i); i++; }
     else if (a === "--pin-keyset") { opts.pinKeyset = takeVal(a, i); i++; }
     else if (a === "--pin-boot-registers") { opts.pinBootRegisters = takeVal(a, i); i++; }
+    else if (a === "--pin-tls-spki") { opts.pinTlsSpki = takeVal(a, i); i++; }
     else if (a === "--nonce") { opts.nonce = takeVal(a, i); i++; }
     else if (a === "--hostname") { opts.hostname = takeVal(a, i); i++; }
+    else if (a === "--attestation") { opts.attestation = takeVal(a, i); i++; }
+    else if (a === "--collateral") { opts.collateral = takeVal(a, i); i++; }
+    else if (a === "--at-epoch") {
+      const v = takeVal(a, i); i++;
+      if (!/^\d+$/.test(v)) fail("--at-epoch must be a non-negative integer");
+      const n = Number(v);
+      if (!Number.isSafeInteger(n)) fail("--at-epoch exceeds safe integer range");
+      opts.atEpoch = n;
+    }
+    else if (a === "--dcap-engine") {
+      const v = takeVal(a, i); i++;
+      if (v !== "native") fail(`--dcap-engine ${v} requires Python verify.py with dcap-qvl (zero-dep Node supports native)`);
+      opts.dcapEngine = v;
+    }
     else if (a === "--signer-key") { opts.signerKey = takeVal(a, i); i++; }
     else if (a === "--min-seq") {
       const v = takeVal(a, i); i++;
@@ -1011,6 +1233,7 @@ if (isMain) {
   }
   if (opts.demoTamper && raw.some((a) => a !== "--demo-tamper")) fail("--demo-tamper cannot be combined with other arguments");
   if (opts.demoTamper) { process.exit(await demoTamper()); }
+  if (opts.verifyQuote && !opts.collateral) fail("--verify-quote requires --collateral <path> (strictly offline)");
   path ??= "sample-receipt.json";
   if (opts.verifyPins) {
     if (!opts.signerKey) fail("--verify-pins requires --signer-key <64-hex>");
@@ -1034,8 +1257,9 @@ if (isMain) {
   const useJson = opts.json;
   try {
     const bundle = readBundle(path);
+    const attBundle = opts.attestation ? readBundle(opts.attestation) : undefined;
     const fmt = detectFormat(bundle);
-    const checks = await verify(bundle, {
+    const [checks, appraisal] = await verifyDetailed(bundle, {
       pinKey: opts.pinKey,
       pinKeyset: opts.pinKeyset,
       requireComposePolicy: opts.requireComposePolicy,
@@ -1043,12 +1267,24 @@ if (isMain) {
       nonce: opts.nonce,
       hostname: opts.hostname,
       pinBootRegisters: opts.pinBootRegisters,
+      pinTlsSpki: opts.pinTlsSpki,
+      verifyQuote: opts.verifyQuote,
+      collateralPath: opts.collateral,
+      atEpoch: opts.atEpoch,
+      attestationBundle: attBundle,
     });
     const verified = !!Object.keys(checks).length && Object.values(checks).every(Boolean);
-    if (useJson) console.log(JSON.stringify({ format: fmt, verified, checks, receipt_id: receiptIdOf(fmt, bundle) }));
-    else {
+    if (useJson) {
+      const out = { format: fmt, verified, checks, receipt_id: receiptIdOf(fmt, bundle) };
+      if (appraisal !== null) out.appraisal = appraisal;
+      console.log(JSON.stringify(out));
+    } else {
       const width = Math.max(...Object.keys(checks).map((k) => k.length));
       for (const [k, v] of Object.entries(checks)) console.log(`  ${k.padEnd(width)}  ${v ? "PASS" : "FAIL"}`);
+      if (appraisal && appraisal.dcap) {
+        const d = appraisal.dcap;
+        console.log(`  tcb_status=${d.tcb_status} fmspc=${d.fmspc} qe=${d.qe_status} module=${d.tdx_module_id} engine=${d.engine}`);
+      }
       const id = receiptIdOf(fmt, bundle);
       if (fmt === "phala_aci_attestation") {
         const host = opts.hostname ?? bundle.hostname;

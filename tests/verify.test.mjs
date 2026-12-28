@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { verify, detectFormat, canon, parseTdxQuoteBody, verifyPinBundle, pinBundleCanonicalBytes } from "../verify.mjs";
+import { verify, verifyDetailed, detectFormat, canon, parseTdxQuoteBody, verifyPinBundle, pinBundleCanonicalBytes } from "../verify.mjs";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 
 const load = (p) => JSON.parse(readFileSync(new URL(`../${p}`, import.meta.url), "utf8"));
@@ -140,10 +140,10 @@ test("conflicting duplicate compose-hash rejected", async () => {
   b.attestation.event_log.splice(1, 0, dup); rechain(b);
   assert.equal((await verify(b)).rtmr3_replay, false);
 });
-test("demo-tamper catches all 14", async () => {
+test("demo-tamper catches all 20", async () => {
   const { execFile } = await import("node:child_process");
   const out = await new Promise(res => execFile("node", ["./verify.mjs", "--demo-tamper"], {cwd: new URL("..", import.meta.url).pathname}, (e, stdout) => res({code: e?.code ?? 0, stdout})));
-  assert.equal(out.code, 0, out.stdout); assert.equal(out.stdout.split("NOT VERIFIED").length - 1, 14);
+  assert.equal(out.code, 0, out.stdout); assert.equal(out.stdout.split("NOT VERIFIED").length - 1, 20);
 });
 
 const TDX = load("fixtures/phala-tdx-attestation-sample.json");
@@ -304,6 +304,83 @@ test("adversarial audit regressions in Node", async () => {
     const bc = setCompose(structuredClone(load("fixtures/dstack-compose-sample.json")), (c) => { c.docker_compose_file += "\n" + badLine + "\n"; });
     assert.equal((await verify(bc)).compose_policy, false, badLine);
   }
-  // --verify-quote refused with exit 2
+  // --verify-quote without --collateral exits 2 (native DCAP needs collateral)
   assert.equal((await runNode(["--verify-quote", "fixtures/phala-tdx-attestation-sample.json"])).code, 2);
+});
+
+test("v0.5.0 native DCAP real fixture, identical appraisal, CLI guards", async () => {
+  const args = ["--verify-quote", "--collateral", "fixtures/phala-tdx-collateral-sample.json", "--at-epoch", String(TDX.captured_at)];
+  const r = await runNode(["--json", ...args, "fixtures/phala-tdx-attestation-sample.json"]);
+  assert.equal(r.code, 0, r.stderr);
+  const py = JSON.parse(r.stdout);
+  assert.equal(py.verified, true); assert.equal(py.checks.dcap_quote, true);
+  assert.equal(py.appraisal.quote_version, 4); assert.equal(py.appraisal.mr_config_id_version, "v3");
+  assert.equal(py.appraisal.tls_spki_sha256, TDX.report.attestation.evidence.downstream_tls_binding.spki_sha256);
+  assert.equal(py.appraisal.dcap.tcb_status, "UpToDate"); assert.equal(py.appraisal.dcap.fmspc, "20A06F000000");
+  assert.equal(py.appraisal.dcap.qe_status, "UpToDate"); assert.equal(py.appraisal.dcap.tdx_module_id, "TDX_01");
+  assert.equal(py.appraisal.dcap.engine, "native");
+  const [checks, appraisal] = await verifyDetailed(structuredClone(TDX), { verifyQuote: true, collateralPath: "fixtures/phala-tdx-collateral-sample.json", atEpoch: TDX.captured_at });
+  assert.ok(Object.values(checks).every(Boolean)); assert.deepEqual(appraisal, py.appraisal);
+  assert.equal((await runNode(["--verify-quote", "--dcap-engine", "both", "--collateral", "fixtures/phala-tdx-collateral-sample.json", "fixtures/phala-tdx-attestation-sample.json"])).code, 2);
+});
+
+test("v0.5.0 native DCAP rejects six attacks", async () => {
+  const colText = readFileSync(new URL("../fixtures/phala-tdx-collateral-sample.json", import.meta.url), "utf8");
+  const epoch = Math.trunc(TDX.captured_at);
+  const mut = (fn) => { const b = structuredClone(TDX); fn(Buffer.from(quoteBytes(b)), b); return b; };
+  const attacks = [
+    ["forged quote sig", mut((q, b) => { q[636 + 10] ^= 1; setQuote(b, q); })],
+    ["forged QE sig", mut((q, b) => { q[636 + 134 + 384 + 10] ^= 1; setQuote(b, q); })],
+    ["broken QE binding", mut((q, b) => { q[636 + 134 + 450] ^= 1; setQuote(b, q); })],
+    ["substituted PCK Root CA", mut((q, b) => { q[q.lastIndexOf(Buffer.from("-----BEGIN CERTIFICATE-----")) + 40] ^= 1; setQuote(b, q); })],
+  ];
+  for (const [name, b] of attacks) assert.equal((await verify(b, { verifyQuote: true, collateralText: colText, atEpoch: epoch })).dcap_quote, false, name);
+  const badCol = JSON.parse(colText); badCol.tcb_info = badCol.tcb_info.replace('"UpToDate"', '"SWHardeningNeeded"');
+  assert.equal((await verify(structuredClone(TDX), { verifyQuote: true, collateralText: JSON.stringify(badCol), atEpoch: epoch })).dcap_quote, false, "tampered TCB Info");
+  assert.equal((await verify(structuredClone(TDX), { verifyQuote: true, collateralText: colText, atEpoch: epoch + 45 * 86400 })).dcap_quote, false, "expired epoch");
+});
+
+test("v0.5.0 pin-tls-spki, hostname, key_custody", async () => {
+  const spki = TDX.report.attestation.evidence.downstream_tls_binding.spki_sha256;
+  const flip = (spki[0] !== "0" ? "0" : "1") + spki.slice(1);
+  assert.equal((await verify(structuredClone(TDX), { pinTlsSpki: spki })).pinned_tls_spki, true);
+  assert.equal((await verify(structuredClone(TDX), { pinTlsSpki: flip })).pinned_tls_spki, false);
+  assert.equal((await verify(structuredClone(TDX), { pinTlsSpki: spki, hostname: "evil.example.com" })).pinned_tls_spki, false);
+  assert.equal((await runNode(["--json", "--pin-tls-spki", spki, "fixtures/phala-tdx-attestation-sample.json"])).code, 0);
+  assert.equal((await runNode(["--json", "--pin-tls-spki", spki, "--hostname", "evil.example.com", "fixtures/phala-tdx-attestation-sample.json"])).code, 1);
+  const b = structuredClone(TDX);
+  for (const k of b.report.attestation.evidence.key_custody.keys) if (k.role === "receipt") k.public_key = (k.public_key[0] !== "0" ? "0" : "1") + k.public_key.slice(1);
+  assert.equal((await verify(b)).key_custody_consistent, false);
+});
+
+test("v0.5.0 --attestation mismatched sample fails closed; synthetic bound passes", async () => {
+  const r = await runNode(["--json", "--attestation", "fixtures/phala-tdx-attestation-sample.json", "sample-receipt.json"]);
+  assert.equal(r.code, 1); assert.equal(JSON.parse(r.stdout).checks.receipt_bound_to_attestation, false);
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pub = Buffer.from(publicKey.export({ format: "der", type: "spki" }).subarray(-32)).toString("hex");
+  const attB = structuredClone(TDX);
+  const ks = structuredClone(attB.report.attestation.workload_keyset);
+  const entry = ks.receipt_signing_keys.find((k) => k.algo === "ed25519"); entry.public_key = pub;
+  const digest = "sha256:" + sha(canon(ks));
+  attB.report.attestation.workload_keyset = ks;
+  attB.report.workload_keyset_digest = digest;
+  const _exp = sha(canon({ keyset_digest: digest, nonce: attB.nonce, purpose: "aci.report_data.v1" })) + "00".repeat(32);
+  const _ev = attB.report.attestation.evidence;
+  const _q = quoteBytes(attB); _q.set(Buffer.from(_exp, "hex"), 568); _ev.quote = "0x" + _q.toString("hex");
+  _ev.quote_report_data = _exp;
+  attB.report.attestation.report_data = _exp.slice(0, 64);
+  for (const _k of _ev.key_custody.keys) if (_k.role === "receipt") _k.public_key = pub;
+  const wid = "sha256:" + "00".repeat(32);
+  const resp = Buffer.from("hello");
+  const receipt = { api_version: "aci/1", receipt_id: "rcpt-synth", workload_id: wid, workload_keyset_digest: digest, event_log: [{ type: "response.returned", wire_hash: "sha256:" + sha(resp) }, { type: "upstream.verified", result: "verified" }], signature: { algo: "ed25519", key_id: entry.key_id, value: "" } };
+  receipt.signature.value = cryptoSign(null, Buffer.from(canon({ ...receipt, signature: { algo: receipt.signature.algo, key_id: receipt.signature.key_id } })), privateKey).toString("hex");
+  const bundle = { attestation: { workload_id: wid, workload_keyset_digest: digest, workload_keyset: ks, receipt_signing_keys: [{ key_id: entry.key_id, algo: "ed25519", public_key: pub }] }, receipt, response_bytes_b64: resp.toString("base64") };
+  const [checks] = await verifyDetailed(bundle, { attestationBundle: attB });
+  assert.equal(checks.receipt_bound_to_attestation, true); assert.equal(checks.attestation_verified, true);
+  const { writeFileSync, mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(tmpdir() + "/bound-");
+  const p = dir + "/r.json"; writeFileSync(p, JSON.stringify(bundle));
+  const ap = dir + "/a.json"; writeFileSync(ap, JSON.stringify(attB));
+  assert.equal((await runNode(["--json", "--attestation", ap, p])).code, 0);
 });

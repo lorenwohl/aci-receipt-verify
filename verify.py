@@ -17,10 +17,10 @@ Usage:
   python3 verify.py sample-receipt.json
   python3 verify.py fixtures/phala-tdx-attestation-sample.json
   python3 verify.py --verify-quote --collateral fixtures/phala-tdx-collateral-sample.json \\
-                    --at-epoch 1798475229 fixtures/phala-tdx-attestation-sample.json
+                    --at-epoch 1798475634 fixtures/phala-tdx-attestation-sample.json
   python3 verify.py --demo-tamper
 
-Default dependency: `cryptography` (Python). Optional: `dcap-qvl` for --verify-quote.
+Default dependency: `cryptography` (Python). Optional: `dcap-qvl` for --dcap-engine dcap-qvl|both.
 No network access.
 """
 import argparse
@@ -36,6 +36,8 @@ import struct
 import sys
 import textwrap
 import time
+
+import dcap
 
 MAX_BUNDLE_BYTES = 10 * 1024 * 1024
 PIN_BUNDLE_MAX_BYTES = 512 * 1024
@@ -656,24 +658,124 @@ def _mr_config_id_ok(mr_config_id, compose_text, compose_obj, rtmr3_ok: bool, ev
     return False
 
 
-def _verify_dcap_offline(raw_quote, collateral_path, at_epoch=None) -> bool:
+def _verify_dcap_offline(raw_quote, collateral_path=None, at_epoch=None, *,
+                         collateral_text=None, dcap_engine="native") -> tuple[bool, dict | None]:
+    if dcap_engine not in ("native", "dcap-qvl", "both"):
+        raise ValueError(f"unknown dcap_engine: {dcap_engine!r}")
+    if collateral_text is None:
+        if not collateral_path:
+            raise ValueError("--collateral <path> is required for offline --verify-quote")
+        try:
+            collateral_text = _read_bundle_bytes(collateral_path).decode("utf-8")
+        except Exception:
+            return False, None
+    q = _quote_bytes(raw_quote)
+    now = int(time.time()) if at_epoch is None else int(at_epoch)
+
+    native_res = None
+    native_ok = False
+    if dcap_engine in ("native", "both"):
+        try:
+            native_res = dcap.verify_tdx_quote_native(q, collateral_text, now)
+            native_ok = (native_res["tcb_status"] in GUARDRAIL_TCB and len(native_res["advisory_ids"]) == 0)
+        except Exception:
+            native_res = None
+            native_ok = False
+        if dcap_engine == "native":
+            return native_ok, native_res
+
     try:
         import dcap_qvl
     except ImportError as exc:
-        raise RuntimeError("dcap-qvl is required for --verify-quote (pip install dcap-qvl)") from exc
-    if not collateral_path:
-        raise ValueError("--collateral <path> is required for offline --verify-quote")
-    q = _quote_bytes(raw_quote)
+        raise RuntimeError(f"dcap-qvl is required for --dcap-engine {dcap_engine} (pip install dcap-qvl)") from exc
+    qvl_res = None
+    qvl_ok = False
     try:
-        col_raw = _read_bundle_bytes(collateral_path).decode("utf-8")
-        col = dcap_qvl.QuoteCollateralV3.from_json(col_raw)
-        now = int(time.time()) if at_epoch is None else int(at_epoch)
+        col = dcap_qvl.QuoteCollateralV3.from_json(collateral_text)
         res = dcap_qvl.verify(q, col, now)
+        status = getattr(res, "status", None)
+        advisories = getattr(res, "advisory_ids", None)
+        if isinstance(status, str) and isinstance(advisories, list):
+            qvl_res = {"engine": "dcap-qvl", "tcb_status": status, "advisory_ids": sorted(advisories)}
+            qvl_ok = status in GUARDRAIL_TCB and len(advisories) == 0
     except Exception:
+        qvl_res = None
+        qvl_ok = False
+
+    if dcap_engine == "dcap-qvl":
+        return qvl_ok, qvl_res
+    # differential oracle mode ("both"): both independent engines must pass AND agree.
+    agreed = (
+        native_ok and qvl_ok and native_res is not None and qvl_res is not None
+        and native_res["tcb_status"] == qvl_res["tcb_status"]
+        and native_res["advisory_ids"] == qvl_res["advisory_ids"]
+    )
+    merged = dict(native_res) if native_res is not None else (dict(qvl_res) if qvl_res is not None else None)
+    if merged is not None:
+        merged["engine"] = "both"
+        merged["differential_oracle_agreed"] = agreed
+    return agreed, merged
+
+
+def _check_tls_spki_binding(ev, pin_tls_spki, target_host=None) -> bool:
+    if not _valid_pin_key(pin_tls_spki) or not isinstance(ev, dict):
         return False
-    status = getattr(res, "status", None)
-    advisories = getattr(res, "advisory_ids", None)
-    return status in GUARDRAIL_TCB and isinstance(advisories, list) and len(advisories) == 0
+    tb = ev.get("downstream_tls_binding")
+    if not isinstance(tb, dict):
+        return False
+    spki = tb.get("spki_sha256")
+    if not _valid_pin_key(spki) or spki.lower() != pin_tls_spki.lower():
+        return False
+    if target_host is not None:
+        dom = tb.get("domain")
+        if not isinstance(dom, str) or dom.strip().lower() != target_host.strip().lower():
+            return False
+    return True
+
+
+def _check_key_custody_consistent(ev, att) -> bool:
+    kc = ev.get("key_custody") if isinstance(ev, dict) else None
+    ks = att.get("workload_keyset") if isinstance(att, dict) else None
+    if not isinstance(kc, dict) or not isinstance(ks, dict):
+        return False
+    kc_keys = kc.get("keys")
+    rs_keys = ks.get("receipt_signing_keys")
+    if not isinstance(kc_keys, list) or not isinstance(rs_keys, list):
+        return False
+    kc_rcpt = [k.get("public_key", "").lower() for k in kc_keys
+               if isinstance(k, dict) and k.get("role") == "receipt" and _valid_pin_key(k.get("public_key"))]
+    ks_entries = [k for k in rs_keys if isinstance(k, dict) and k.get("algo") == "ed25519"
+                  and _non_empty_str(k.get("key_id")) and _valid_pin_key(k.get("public_key"))]
+    if len(ks_entries) != len(rs_keys):
+        return False
+    ks_ids = [k["key_id"] for k in ks_entries]
+    ks_rcpt = [k["public_key"].lower() for k in ks_entries]
+    if len(ks_ids) != len(set(ks_ids)) or len(ks_rcpt) != len(set(ks_rcpt)):
+        return False
+    if len(kc_rcpt) != len(set(kc_rcpt)):
+        return False
+    return bool(kc_rcpt) and set(kc_rcpt) == set(ks_rcpt)
+
+
+def _build_appraisal(parsed_quote, mr_config_version=None, ev=None, dcap_info=None) -> dict | None:
+    if not isinstance(parsed_quote, dict) and dcap_info is None:
+        return None
+    out = {}
+    if isinstance(parsed_quote, dict):
+        out["quote_version"] = parsed_quote["version"]
+        out["mr_td"] = parsed_quote["mr_td"]
+        out["mr_config_id_version"] = mr_config_version
+        out["rtmr0"] = parsed_quote["rtmr0"]
+        out["rtmr1"] = parsed_quote["rtmr1"]
+        out["rtmr2"] = parsed_quote["rtmr2"]
+        out["rtmr3"] = parsed_quote["rtmr3"]
+    if isinstance(ev, dict) and isinstance(ev.get("downstream_tls_binding"), dict):
+        spki = ev["downstream_tls_binding"].get("spki_sha256")
+        if _valid_pin_key(spki):
+            out["tls_spki_sha256"] = spki.lower()
+    if dcap_info is not None:
+        out["dcap"] = dcap_info
+    return out or None
 
 
 def _check_boot_registers(parsed_quote, pin_boot_registers) -> bool:
@@ -715,8 +817,9 @@ def _check_report_data_binding(parsed_quote, keyset_digest, nonce, ev=None, att=
 
 
 def _verify_phala_aci_attestation(bundle, *, nonce=None, hostname=None, pin_boot_registers=None,
-                                  pin_keyset=None, allowed_publishers=None,
-                                  verify_quote=False, collateral_path=None, at_epoch=None) -> dict:
+                                  pin_keyset=None, pin_tls_spki=None, allowed_publishers=None,
+                                  verify_quote=False, collateral_path=None, collateral_text=None,
+                                  at_epoch=None, dcap_engine="native") -> tuple[dict, dict | None]:
     is_wrapped = bundle.get("format") == "phala_aci_attestation"
     report = bundle["report"] if is_wrapped else bundle
     att = report.get("attestation")
@@ -760,27 +863,47 @@ def _verify_phala_aci_attestation(bundle, *, nonce=None, hostname=None, pin_boot
         if parsed_quote else (False, {})
     )
     checks["rtmr3_replay"] = rtmr3_ok
-    checks["mr_config_id"] = bool(
+    mr_ok = bool(
         parsed_quote and _mr_config_id_ok(parsed_quote["mr_config_id"], text, parsed_compose, rtmr3_ok, events_by_name)
     )
+    checks["mr_config_id"] = mr_ok
+    mr_ver = None
+    if mr_ok and parsed_quote:
+        mr_ver = "v1" if parsed_quote["mr_config_id"].startswith("01") else ("v3" if parsed_quote["mr_config_id"].startswith("03") else None)
     checks["compose_policy"] = bool(parsed_quote) and _compose_policy_ok(parsed_compose, allowed_publishers)
 
     target_host = hostname if hostname is not None else (bundle.get("hostname") if is_wrapped else None)
     if target_host is not None:
         checks["hostname_tee_policy"] = bool(parsed_quote) and _hostname_tee_policy_ok(parsed_compose, target_host)
 
+    if "key_custody" in ev and ev["key_custody"] is not None:
+        checks["key_custody_consistent"] = bool(parsed_quote) and _check_key_custody_consistent(ev, att)
+
+    if pin_tls_spki is not None:
+        checks["pinned_tls_spki"] = bool(parsed_quote) and _check_tls_spki_binding(ev, pin_tls_spki, target_host=target_host)
+
     if pin_boot_registers is not None:
         checks["pinned_boot_registers"] = _check_boot_registers(parsed_quote, pin_boot_registers)
     if pin_keyset is not None:
         checks["pinned_keyset"] = bool(_non_empty_str(pin_keyset) and kd == pin_keyset)
+    dcap_info = None
     if verify_quote:
-        checks["dcap_quote"] = bool(parsed_quote) and _verify_dcap_offline(ev["quote"], collateral_path, at_epoch=at_epoch)
-    return checks
+        if parsed_quote:
+            dcap_ok, dcap_info = _verify_dcap_offline(
+                ev["quote"], collateral_path, at_epoch=at_epoch,
+                collateral_text=collateral_text, dcap_engine=dcap_engine,
+            )
+            checks["dcap_quote"] = dcap_ok
+        else:
+            checks["dcap_quote"] = False
+    appraisal = _build_appraisal(parsed_quote, mr_config_version=mr_ver, ev=ev, dcap_info=dcap_info)
+    return checks, appraisal
 
 
 def _verify_phala_aci(bundle, *, require_compose_policy=False, allowed_publishers=None,
-                      nonce=None, hostname=None, pin_boot_registers=None,
-                      verify_quote=False, collateral_path=None, at_epoch=None) -> dict:
+                      nonce=None, hostname=None, pin_boot_registers=None, pin_tls_spki=None,
+                      verify_quote=False, collateral_path=None, collateral_text=None,
+                      at_epoch=None, dcap_engine="native", attestation_bundle=None) -> tuple[dict, dict | None]:
     att, receipt = bundle["attestation"], bundle["receipt"]
     if not isinstance(att, dict) or not isinstance(receipt, dict):
         raise ValueError("attestation and receipt must be JSON objects")
@@ -829,6 +952,40 @@ def _verify_phala_aci(bundle, *, require_compose_policy=False, allowed_publisher
         except Exception:
             checks["keyset_digest"] = False
 
+    if attestation_bundle is not None:
+        if not isinstance(attestation_bundle, dict) or detect_format(attestation_bundle) != "phala_aci_attestation":
+            checks["attestation_verified"] = False
+            checks["receipt_bound_to_attestation"] = False
+            return checks, None
+        att_checks, att_appraisal = _verify_phala_aci_attestation(
+            attestation_bundle, nonce=nonce, hostname=hostname,
+            pin_boot_registers=pin_boot_registers, pin_tls_spki=pin_tls_spki,
+            allowed_publishers=allowed_publishers, verify_quote=verify_quote,
+            collateral_path=collateral_path, collateral_text=collateral_text,
+            at_epoch=at_epoch, dcap_engine=dcap_engine,
+        )
+        checks["attestation_verified"] = bool(att_checks) and all(att_checks.values())
+        att_rep = attestation_bundle["report"] if attestation_bundle.get("format") == "phala_aci_attestation" else attestation_bundle
+        att_kd_bound = att_rep.get("workload_keyset_digest")
+        att_ks = att_rep.get("attestation", {}).get("workload_keyset", {})
+        att_rs_keys = att_ks.get("receipt_signing_keys", []) if isinstance(att_ks, dict) else []
+        att_rs_ids = [k.get("key_id") for k in att_rs_keys if isinstance(k, dict) and _non_empty_str(k.get("key_id"))]
+        dup_att_key_id = len(att_rs_ids) != len(set(att_rs_ids))
+        bound_matches = [
+            k for k in att_rs_keys
+            if isinstance(k, dict) and k.get("key_id") == sig.get("key_id")
+            and k.get("algo") == "ed25519" and _valid_pin_key(k.get("public_key"))
+        ]
+        bound_key = bound_matches[0] if (not dup_att_key_id and len(bound_matches) == 1) else None
+        checks["receipt_bound_to_attestation"] = bool(
+            checks["attestation_verified"] and checks["signature"]
+            and _non_empty_str(att_kd_bound) and rcpt_kd == att_kd_bound
+            and bound_key is not None and key is not None
+            and bound_key["public_key"].lower() == str(key.get("public_key", "")).lower()
+            and _ed25519_verify(bound_key["public_key"], sig.get("value"), canonical_signing_bytes(receipt))
+        )
+        return checks, att_appraisal
+
     ev = att.get("evidence") if isinstance(att.get("evidence"), dict) else {}
     raw_quote = ev.get("quote") if "quote" in ev else att.get("quote")
     parsed_quote = None
@@ -846,12 +1003,16 @@ def _verify_phala_aci(bundle, *, require_compose_policy=False, allowed_publisher
 
     compose_container = ev if ("app_compose" in ev or "event_log" in ev) else att
     has_compose = "app_compose" in compose_container or "event_log" in compose_container
+    mr_ver = None
     if has_compose or require_compose_policy:
         text, parsed = _compose_text_and_obj(compose_container) if has_compose else (None, None)
         rtmr3_target = parsed_quote["rtmr3"] if parsed_quote else compose_container.get("rtmr3", "")
         mr_config_target = parsed_quote["mr_config_id"] if parsed_quote else compose_container.get("mr_config_id")
         rtmr3_ok, events_by_name = _replay_rtmr3(compose_container.get("event_log"), rtmr3_target, text) if has_compose else (False, {})
-        checks["mr_config_id"] = has_compose and _mr_config_id_ok(mr_config_target, text, parsed, rtmr3_ok, events_by_name)
+        mr_ok = has_compose and _mr_config_id_ok(mr_config_target, text, parsed, rtmr3_ok, events_by_name)
+        checks["mr_config_id"] = mr_ok
+        if mr_ok and isinstance(mr_config_target, str):
+            mr_ver = "v1" if mr_config_target.lower().startswith("01") else ("v3" if mr_config_target.lower().startswith("03") else None)
         checks["rtmr3_replay"] = rtmr3_ok
         checks["compose_policy"] = has_compose and _compose_policy_ok(parsed, allowed_publishers)
         if hostname is not None:
@@ -859,11 +1020,22 @@ def _verify_phala_aci(bundle, *, require_compose_policy=False, allowed_publisher
     elif hostname is not None:
         checks["hostname_tee_policy"] = False
 
+    if pin_tls_spki is not None:
+        checks["pinned_tls_spki"] = bool(parsed_quote) and _check_tls_spki_binding(ev, pin_tls_spki, target_host=hostname)
     if pin_boot_registers is not None:
         checks["pinned_boot_registers"] = _check_boot_registers(parsed_quote, pin_boot_registers)
+    dcap_info = None
     if verify_quote:
-        checks["dcap_quote"] = bool(parsed_quote and raw_quote is not None) and _verify_dcap_offline(raw_quote, collateral_path, at_epoch=at_epoch)
-    return checks
+        if parsed_quote and raw_quote is not None:
+            dcap_ok, dcap_info = _verify_dcap_offline(
+                raw_quote, collateral_path, at_epoch=at_epoch,
+                collateral_text=collateral_text, dcap_engine=dcap_engine,
+            )
+            checks["dcap_quote"] = dcap_ok
+        else:
+            checks["dcap_quote"] = False
+    appraisal = _build_appraisal(parsed_quote, mr_config_version=mr_ver, ev=ev, dcap_info=dcap_info)
+    return checks, appraisal
 
 
 def _near_ai_resolved_key(bundle):
@@ -953,27 +1125,31 @@ def _apply_pins(checks, fmt, bundle, pin_key=None, pin_keyset=None):
     return checks
 
 
-def verify(bundle: dict, *, pin_key=None, pin_keyset=None, require_compose_policy=False,
-           allowed_publishers=None, nonce=None, hostname=None, pin_boot_registers=None,
-           verify_quote=False, collateral_path=None, at_epoch=None) -> dict:
+def verify_detailed(bundle: dict, *, pin_key=None, pin_keyset=None, require_compose_policy=False,
+                    allowed_publishers=None, nonce=None, hostname=None, pin_boot_registers=None,
+                    pin_tls_spki=None, verify_quote=False, collateral_path=None, collateral_text=None,
+                    at_epoch=None, dcap_engine="native", attestation_bundle=None) -> tuple[dict, dict | None]:
     fmt = detect_format(bundle)
     if fmt == "phala_aci_attestation":
-        checks = _verify_phala_aci_attestation(
+        checks, appraisal = _verify_phala_aci_attestation(
             bundle, nonce=nonce, hostname=hostname, pin_boot_registers=pin_boot_registers,
-            pin_keyset=pin_keyset, allowed_publishers=allowed_publishers,
-            verify_quote=verify_quote, collateral_path=collateral_path, at_epoch=at_epoch,
+            pin_keyset=pin_keyset, pin_tls_spki=pin_tls_spki, allowed_publishers=allowed_publishers,
+            verify_quote=verify_quote, collateral_path=collateral_path, collateral_text=collateral_text,
+            at_epoch=at_epoch, dcap_engine=dcap_engine,
         )
         if pin_key is not None:
             checks["pinned_key"] = False
-        return checks
+        return checks, appraisal
     if fmt == "phala_aci":
-        checks = _verify_phala_aci(
+        checks, appraisal = _verify_phala_aci(
             bundle, require_compose_policy=require_compose_policy, allowed_publishers=allowed_publishers,
             nonce=nonce, hostname=hostname, pin_boot_registers=pin_boot_registers,
-            verify_quote=verify_quote, collateral_path=collateral_path, at_epoch=at_epoch,
+            pin_tls_spki=pin_tls_spki, verify_quote=verify_quote, collateral_path=collateral_path,
+            collateral_text=collateral_text, at_epoch=at_epoch, dcap_engine=dcap_engine,
+            attestation_bundle=attestation_bundle,
         )
     else:
-        checks = _verify_near_ai(bundle)
+        checks, appraisal = _verify_near_ai(bundle), None
         if require_compose_policy:
             checks["compose_policy"] = False
         if nonce is not None:
@@ -982,9 +1158,29 @@ def verify(bundle: dict, *, pin_key=None, pin_keyset=None, require_compose_polic
             checks["hostname_tee_policy"] = False
         if pin_boot_registers is not None:
             checks["pinned_boot_registers"] = False
+        if pin_tls_spki is not None:
+            checks["pinned_tls_spki"] = False
         if verify_quote:
             checks["dcap_quote"] = False
-    return _apply_pins(checks, fmt, bundle, pin_key, pin_keyset)
+        if attestation_bundle is not None:
+            checks["attestation_verified"] = False
+            checks["receipt_bound_to_attestation"] = False
+    return _apply_pins(checks, fmt, bundle, pin_key, pin_keyset), appraisal
+
+
+def verify(bundle: dict, *, pin_key=None, pin_keyset=None, require_compose_policy=False,
+           allowed_publishers=None, nonce=None, hostname=None, pin_boot_registers=None,
+           pin_tls_spki=None, verify_quote=False, collateral_path=None, collateral_text=None,
+           at_epoch=None, dcap_engine="native", attestation_bundle=None) -> dict:
+    checks, _ = verify_detailed(
+        bundle, pin_key=pin_key, pin_keyset=pin_keyset,
+        require_compose_policy=require_compose_policy, allowed_publishers=allowed_publishers,
+        nonce=nonce, hostname=hostname, pin_boot_registers=pin_boot_registers,
+        pin_tls_spki=pin_tls_spki, verify_quote=verify_quote,
+        collateral_path=collateral_path, collateral_text=collateral_text,
+        at_epoch=at_epoch, dcap_engine=dcap_engine, attestation_bundle=attestation_bundle,
+    )
+    return checks
 
 
 # ------------------------------------------------ ADR-0081 signed pin bundles
@@ -1234,6 +1430,45 @@ def _tdx_tamper_variants(base):
     yield "hostname in allow_non_tee_domains", b, {}
 
 
+def _dcap_tamper_variants(base, col_text):
+    epoch = int(base["captured_at"])
+    # 15. DCAP forged quote ECDSA signature
+    b = copy.deepcopy(base)
+    q = bytearray(bytes.fromhex(b["report"]["attestation"]["evidence"]["quote"].removeprefix("0x")))
+    q[636 + 10] ^= 0x01
+    b["report"]["attestation"]["evidence"]["quote"] = "0x" + q.hex()
+    yield "DCAP forged quote ECDSA sig", b, {"verify_quote": True, "collateral_text": col_text, "at_epoch": epoch}
+    # 16. DCAP forged QE report ECDSA signature
+    b = copy.deepcopy(base)
+    q = bytearray(bytes.fromhex(b["report"]["attestation"]["evidence"]["quote"].removeprefix("0x")))
+    q[636 + 134 + 384 + 10] ^= 0x01
+    b["report"]["attestation"]["evidence"]["quote"] = "0x" + q.hex()
+    yield "DCAP forged QE report ECDSA sig", b, {"verify_quote": True, "collateral_text": col_text, "at_epoch": epoch}
+    # 17. DCAP broken QE report binding (qe_auth_data modified)
+    b = copy.deepcopy(base)
+    q = bytearray(bytes.fromhex(b["report"]["attestation"]["evidence"]["quote"].removeprefix("0x")))
+    q[636 + 134 + 450] ^= 0x01
+    b["report"]["attestation"]["evidence"]["quote"] = "0x" + q.hex()
+    yield "DCAP broken QE report binding", b, {"verify_quote": True, "collateral_text": col_text, "at_epoch": epoch}
+    # 18. DCAP substituted PCK Root CA (corrupt root cert in quote and clear collateral fallback)
+    b = copy.deepcopy(base)
+    q = bytearray(bytes.fromhex(b["report"]["attestation"]["evidence"]["quote"].removeprefix("0x")))
+    pem_start = q.rfind(b"-----BEGIN CERTIFICATE-----")
+    q[pem_start + 40] ^= 0x01
+    b["report"]["attestation"]["evidence"]["quote"] = "0x" + q.hex()
+    col_no_pck = json.loads(col_text)
+    col_no_pck["pck_certificate_chain"] = ""
+    yield "DCAP substituted PCK Root CA", b, {"verify_quote": True, "collateral_text": json.dumps(col_no_pck), "at_epoch": epoch}
+    # 19. DCAP tampered Intel TCB Info JSON
+    b = copy.deepcopy(base)
+    col_obj = json.loads(col_text)
+    col_obj["tcb_info"] = col_obj["tcb_info"].replace('"UpToDate"', '"SWHardeningNeeded"', 1)
+    yield "DCAP tampered Intel TCB Info", b, {"verify_quote": True, "collateral_text": json.dumps(col_obj), "at_epoch": epoch}
+    # 20. DCAP expired collateral epoch
+    b = copy.deepcopy(base)
+    yield "DCAP expired collateral epoch", b, {"verify_quote": True, "collateral_text": col_text, "at_epoch": epoch + 45 * 86400}
+
+
 def demo_tamper() -> int:
     base = _load_fixture_json("sample-receipt.json")
     rows = []
@@ -1271,13 +1506,14 @@ def demo_tamper() -> int:
         rows.append((name, checks, caught))
 
     tbase = _load_fixture_json("fixtures/phala-tdx-attestation-sample.json")
+    col_text = _load_fixture_bytes("fixtures/phala-tdx-collateral-sample.json").decode("utf-8")
     try:
-        tintact = verify(tbase)
+        tintact = verify(tbase, verify_quote=True, collateral_text=col_text, at_epoch=int(tbase["captured_at"]))
     except Exception:
         tintact = {}
     tok = bool(tintact) and all(tintact.values())
     all_caught = all_caught and tok
-    rows.append(("intact real Phala TDX quote", tintact, tok))
+    rows.append(("intact real Phala TDX + DCAP", tintact, tok))
     for name, mutated, kw in _tdx_tamper_variants(tbase):
         try:
             checks = verify(mutated, **kw)
@@ -1299,7 +1535,17 @@ def demo_tamper() -> int:
     all_caught = all_caught and rb_caught
     rows.append(("pin-bundle rollback rejected", pb_rb, rb_caught))
 
-    print("Tamper Museum - receipts + dstack compose + real Phala TDX quote + signed pin bundle")
+    # 15-20. Native Intel TDX DCAP cryptographic attacks
+    for name, mutated, kw in _dcap_tamper_variants(tbase, col_text):
+        try:
+            checks = verify(mutated, **kw)
+            caught = bool(checks) and not all(checks.values())
+        except Exception:
+            checks, caught = {}, True
+        all_caught = all_caught and caught
+        rows.append((name, checks, caught))
+
+    print("Tamper Museum - receipts + dstack compose + real Phala TDX + native DCAP + signed pin bundle")
     print(f"  {'variant':<35} {'result':<14} {'caught?'}")
     for name, checks, ok in rows:
         verified_row = bool(checks) and all(checks.values())
@@ -1309,7 +1555,7 @@ def demo_tamper() -> int:
         print(f"  {name:<35} {label:<14} {status}  ({detail})")
     print(f"\n{'PASS' if all_caught else 'FAIL'} - intact samples "
           f"{'pass' if all_caught else 'FAIL'}; "
-          f"all 14 tampered variants {'caught' if all_caught else 'NOT ALL CAUGHT'}")
+          f"all 20 tampered variants {'caught' if all_caught else 'NOT ALL CAUGHT'}")
     return 0 if all_caught else 1
 
 
@@ -1321,13 +1567,16 @@ def main(argv=None):
     parser.add_argument("--pin-key", dest="pin_key", default=None)
     parser.add_argument("--pin-keyset", dest="pin_keyset", default=None)
     parser.add_argument("--pin-boot-registers", dest="pin_boot_registers", default=None)
+    parser.add_argument("--pin-tls-spki", dest="pin_tls_spki", default=None)
     parser.add_argument("--nonce", dest="nonce", default=None)
     parser.add_argument("--hostname", dest="hostname", default=None)
+    parser.add_argument("--attestation", dest="attestation", default=None)
     parser.add_argument("--require-compose-policy", action="store_true")
     parser.add_argument("--allow-publisher", action="append", default=None, dest="allow_publisher")
     parser.add_argument("--verify-quote", action="store_true")
     parser.add_argument("--collateral", dest="collateral", default=None)
     parser.add_argument("--at-epoch", dest="at_epoch", type=int, default=None)
+    parser.add_argument("--dcap-engine", dest="dcap_engine", choices=("native", "dcap-qvl", "both"), default="native")
     parser.add_argument("--verify-pins", action="store_true")
     parser.add_argument("--signer-key", dest="signer_key", default=None)
     parser.add_argument("--min-seq", dest="min_seq", type=int, default=0)
@@ -1368,8 +1617,9 @@ def main(argv=None):
     use_json = opts.json
     try:
         bundle = _load_bundle_json(path)
+        att_bundle = _load_bundle_json(opts.attestation) if opts.attestation else None
         fmt = detect_format(bundle)
-        checks = verify(
+        checks, appraisal = verify_detailed(
             bundle,
             pin_key=opts.pin_key,
             pin_keyset=opts.pin_keyset,
@@ -1378,9 +1628,12 @@ def main(argv=None):
             nonce=opts.nonce,
             hostname=opts.hostname,
             pin_boot_registers=opts.pin_boot_registers,
+            pin_tls_spki=opts.pin_tls_spki,
             verify_quote=opts.verify_quote,
             collateral_path=opts.collateral,
             at_epoch=opts.at_epoch,
+            dcap_engine=opts.dcap_engine,
+            attestation_bundle=att_bundle,
         )
     except Exception as exc:
         if use_json:
@@ -1390,12 +1643,18 @@ def main(argv=None):
         sys.exit(1)
     verified = bool(checks) and all(checks.values())
     if use_json:
-        print(json.dumps({"format": fmt, "verified": verified, "checks": checks,
-                          "receipt_id": receipt_id_of(fmt, bundle)}))
+        out = {"format": fmt, "verified": verified, "checks": checks,
+               "receipt_id": receipt_id_of(fmt, bundle)}
+        if appraisal is not None:
+            out["appraisal"] = appraisal
+        print(json.dumps(out))
     else:
         width = max(len(k) for k in checks)
         for name, ok in checks.items():
             print(f"  {name:<{width}}  {'PASS' if ok else 'FAIL'}")
+        if appraisal and appraisal.get("dcap"):
+            d = appraisal["dcap"]
+            print(f"  tcb_status={d.get('tcb_status')} fmspc={d.get('fmspc')} qe={d.get('qe_status')} module={d.get('tdx_module_id')} engine={d.get('engine')}")
         extra = ""
         if fmt == "phala_aci":
             extra = f" - receipt {receipt_id_of(fmt, bundle)} for model {bundle.get('model')}"

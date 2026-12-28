@@ -28,12 +28,12 @@ def test_all_formats_pass(path):
 
 def test_demo_tamper_python():
     r = run_py("--demo-tamper"); assert r.returncode == 0, r.stdout + r.stderr
-    assert "PASS" in r.stdout and r.stdout.count("NOT VERIFIED") == 14
+    assert "PASS" in r.stdout and r.stdout.count("NOT VERIFIED") == 20
 
 def test_demo_tamper_node():
     r = subprocess.run(["node", str(ROOT / "verify.mjs"), "--demo-tamper"], capture_output=True, text=True, cwd=ROOT)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.count("NOT VERIFIED") == 14
+    assert r.stdout.count("NOT VERIFIED") == 20
 
 @pytest.mark.parametrize("name,mutate", [
     ("edited answer byte", lambda b: b.update(response_bytes_b64=base64.b64encode(
@@ -510,3 +510,132 @@ def test_pin_bundle_duplicate_keys_rejected(tmp_path):
     p = tmp_path / "dup-pin.json"; p.write_text(dup)
     assert run_py("--json", "--verify-pins", "--signer-key", TDX_PUB, p).returncode == 1
     assert run_node("--json", "--verify-pins", "--signer-key", TDX_PUB, p).returncode == 1
+
+# ---- v0.5.0: native DCAP in both engines, differential oracle, TLS pin, key custody, --attestation ----
+
+COLLATERAL = ROOT / "fixtures/phala-tdx-collateral-sample.json"
+def _flip_hex(h):
+    return ("0" if h[0] != "0" else "1") + h[1:]
+def _dcap_cli_args():
+    return ["--verify-quote", "--collateral", str(COLLATERAL), "--at-epoch", str(_tdx_bundle()["captured_at"])]
+def test_native_dcap_real_fixture_python_and_node_identical_appraisal():
+    py = json.loads(run_py("--json", *_dcap_cli_args(), PHALA_TDX).stdout)
+    nd = json.loads(run_node("--json", *_dcap_cli_args(), PHALA_TDX).stdout)
+    assert py == nd, (py, nd)
+    assert py["verified"] is True and py["checks"]["dcap_quote"] is True
+    a = py["appraisal"]
+    assert a["quote_version"] == 4 and a["mr_config_id_version"] == "v3"
+    assert a["tls_spki_sha256"] == _tdx_bundle()["report"]["attestation"]["evidence"]["downstream_tls_binding"]["spki_sha256"]
+    d = a["dcap"]
+    assert d["tcb_status"] == "UpToDate" and d["fmspc"] == "20A06F000000" and d["qe_status"] == "UpToDate" and d["tdx_module_id"] == "TDX_01"
+    assert d["engine"] == "native" and "collateral_issue_date" in d and "collateral_next_update" in d
+    assert run_py(*_dcap_cli_args(), PHALA_TDX).returncode == 0
+    assert run_node(*_dcap_cli_args(), PHALA_TDX).returncode == 0
+
+def test_node_verify_quote_cli_guards():
+    assert run_node("--verify-quote", PHALA_TDX).returncode == 2
+    assert run_node("--verify-quote", "--dcap-engine", "both", "--collateral", str(COLLATERAL), PHALA_TDX).returncode == 2
+    assert run_node(*_dcap_cli_args(), PHALA_TDX).returncode == 0
+
+@pytest.mark.skipif(_ilu.find_spec("dcap_qvl") is None, reason="dcap-qvl not installed")
+def test_differential_oracle_both_passes_and_rejects_attacks():
+    col_text = COLLATERAL.read_text()
+    checks, appraisal = verify.verify_detailed(_tdx_bundle(), verify_quote=True, collateral_text=col_text, at_epoch=_tdx_bundle()["captured_at"], dcap_engine="both")
+    assert all(checks.values()), checks
+    assert appraisal["dcap"]["differential_oracle_agreed"] is True and appraisal["dcap"]["engine"] == "both"
+    for _name, mutated, kw in verify._dcap_tamper_variants(_tdx_bundle(), col_text):
+        for engine in ("native", "dcap-qvl", "both"):
+            assert verify.verify(mutated, dcap_engine=engine, **kw)["dcap_quote"] is False, (engine, _name)
+
+    # Documented differential finding: corrupting the embedded type-5 PCK cert chain inside
+    # the quote while leaving collateral.pck_certificate_chain intact is caught by native
+    # Python, native Node, and --dcap-engine both, whereas dcap-qvl falls back to the
+    # collateral's pck_certificate_chain.
+    corrupt_q = copy.deepcopy(_tdx_bundle())
+    qb = _quote_bytes_of(corrupt_q)
+    pos = qb.rfind(b"-----BEGIN CERTIFICATE-----")
+    qb[pos + 40] ^= 0x01
+    _set_quote(corrupt_q, qb)
+    ep = corrupt_q["captured_at"]
+    assert verify.verify(corrupt_q, verify_quote=True, collateral_text=col_text, at_epoch=ep, dcap_engine="native")["dcap_quote"] is False
+    assert verify.verify(corrupt_q, verify_quote=True, collateral_text=col_text, at_epoch=ep, dcap_engine="both")["dcap_quote"] is False
+
+def test_native_dcap_rejects_six_attacks_python_and_node():
+    col_text = COLLATERAL.read_text()
+    variants = list(verify._dcap_tamper_variants(_tdx_bundle(), col_text))
+    assert len(variants) == 6
+    for name, mutated, kw in variants:
+        assert verify.verify(mutated, **kw)["dcap_quote"] is False, name
+    # Node: replicate the same six mutations via CLI tmp files (except TCB Info, which needs collateral mutation)
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as td:
+        for name, mutated, kw in variants[:4] + variants[5:]:
+            p = os.path.join(td, "m.json"); Path(p).write_text(json.dumps(mutated))
+            r = run_node("--json", "--verify-quote", "--collateral", str(COLLATERAL), "--at-epoch", str(kw["at_epoch"]), p)
+            assert r.returncode == 1 and json.loads(r.stdout)["checks"]["dcap_quote"] is False, name
+        # TCB Info: mutated collateral
+        name, mutated, kw = variants[4]
+        col = json.loads(col_text); col["tcb_info"] = col["tcb_info"].replace('"UpToDate"', '"SWHardeningNeeded"', 1)
+        cp = os.path.join(td, "col.json"); Path(cp).write_text(json.dumps(col))
+        r = run_node("--json", "--verify-quote", "--collateral", cp, "--at-epoch", str(kw["at_epoch"]), PHALA_TDX)
+        assert r.returncode == 1 and json.loads(r.stdout)["checks"]["dcap_quote"] is False, name
+
+def test_pin_tls_spki_and_hostname():
+    b = _tdx_bundle(); spki = b["report"]["attestation"]["evidence"]["downstream_tls_binding"]["spki_sha256"]
+    assert verify.verify(copy.deepcopy(b), pin_tls_spki=spki)["pinned_tls_spki"] is True
+    assert verify.verify(copy.deepcopy(b), pin_tls_spki=_flip_hex(spki))["pinned_tls_spki"] is False
+    assert verify.verify(copy.deepcopy(b), pin_tls_spki=spki, hostname="evil.example.com")["pinned_tls_spki"] is False
+    assert run_py("--json", "--pin-tls-spki", spki, PHALA_TDX).returncode == 0
+    assert run_node("--json", "--pin-tls-spki", spki, PHALA_TDX).returncode == 0
+    assert run_node("--json", "--pin-tls-spki", spki, "--hostname", "evil.example.com", PHALA_TDX).returncode == 1
+
+def test_key_custody_tamper_fails():
+    b = _tdx_bundle()
+    for k in b["report"]["attestation"]["evidence"]["key_custody"]["keys"]:
+        if k.get("role") == "receipt":
+            k["public_key"] = _flip_hex(k["public_key"]); break
+    assert verify.verify(b)["key_custody_consistent"] is False
+    assert verify.verify(_tdx_bundle())["key_custody_consistent"] is True
+
+def _synthetic_bound_receipt(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    priv = Ed25519PrivateKey.generate()
+    pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    att_b = _tdx_bundle()
+    ks = copy.deepcopy(att_b["report"]["attestation"]["workload_keyset"])
+    entry = next(k for k in ks["receipt_signing_keys"] if k.get("algo") == "ed25519")
+    key_id = entry["key_id"]; entry["public_key"] = pub
+    digest = "sha256:" + hashlib.sha256(verify.canonical_json(ks)).hexdigest()
+    att_b["report"]["attestation"]["workload_keyset"] = ks
+    att_b["report"]["workload_keyset_digest"] = digest
+    # Re-bind the synthetic attestation to the new digest/key: patch quote
+    # report_data (offset 48+520), evidence quote_report_data, and key custody.
+    _exp = hashlib.sha256(verify.canonical_json({"keyset_digest": digest, "nonce": att_b["nonce"], "purpose": "aci.report_data.v1"})).hexdigest() + "00" * 32
+    _ev = att_b["report"]["attestation"]["evidence"]
+    _q = bytearray(bytes.fromhex(_ev["quote"].removeprefix("0x"))); _q[568:632] = bytes.fromhex(_exp); _ev["quote"] = "0x" + bytes(_q).hex()
+    _ev["quote_report_data"] = _exp
+    att_b["report"]["attestation"]["report_data"] = _exp[:64]
+    for _k in _ev["key_custody"]["keys"]:
+        if _k.get("role") == "receipt": _k["public_key"] = pub
+    wid = "sha256:" + "00" * 32
+    resp = b"hello"; events = [{"type": "response.returned", "wire_hash": "sha256:" + hashlib.sha256(resp).hexdigest()}, {"type": "upstream.verified", "result": "verified"}]
+    receipt = {"api_version": "aci/1", "receipt_id": "rcpt-synth", "workload_id": wid, "workload_keyset_digest": digest, "event_log": events, "signature": {"algo": "ed25519", "key_id": key_id, "value": ""}}
+    receipt["signature"]["value"] = priv.sign(verify.canonical_signing_bytes(receipt)).hex()
+    bundle = {"attestation": {"workload_id": wid, "workload_keyset_digest": digest, "workload_keyset": ks, "receipt_signing_keys": [{"key_id": key_id, "algo": "ed25519", "public_key": pub}]}, "receipt": receipt, "response_bytes_b64": base64.b64encode(resp).decode()}
+    return bundle, att_b
+
+def test_attestation_mismatched_sample_fails_closed():
+    r = run_py("--json", "--attestation", PHALA_TDX, FIXTURES["phala_aci"])
+    assert r.returncode == 1 and json.loads(r.stdout)["checks"]["receipt_bound_to_attestation"] is False
+    r = run_node("--json", "--attestation", "fixtures/phala-tdx-attestation-sample.json", "sample-receipt.json")
+    assert r.returncode == 1 and json.loads(r.stdout)["checks"]["receipt_bound_to_attestation"] is False
+
+def test_attestation_positive_synthetic_bound(tmp_path):
+    bundle, att_b = _synthetic_bound_receipt(tmp_path)
+    checks, _ = verify.verify_detailed(bundle, attestation_bundle=att_b)
+    assert checks["receipt_bound_to_attestation"] is True and checks["attestation_verified"] is True, checks
+    rp = tmp_path / "r.json"; rp.write_text(json.dumps(bundle))
+    ap = tmp_path / "a.json"; ap.write_text(json.dumps(att_b))
+    assert run_py("--json", "--attestation", ap, rp).returncode == 0
+    assert run_node("--json", "--attestation", str(ap), str(rp)).returncode == 0

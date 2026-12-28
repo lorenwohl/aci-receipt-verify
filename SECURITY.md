@@ -24,16 +24,18 @@ Only the latest commit on `main` receives security fixes.
   `verify.py` or `verify.mjs` reports as `VERIFIED`
   (`verified: true`).
 - Cross-runtime discrepancies where `verify.py` and `verify.mjs`
-  disagree on `format`, `verified`, or `checks`.
+  disagree on `format`, `verified`, `checks`, or `appraisal`.
 - Strict base64, hex, canonical JSON, or Ed25519 parsing bugs that
   weaken fail-closed behavior, including non-canonical base64,
   non-finite JSON constants (`NaN`/`Infinity`), duplicate `key_id`
   entries, and duplicate `response.returned` / `upstream.verified`
   events.
 - Caller-pinning bugs: `--pin-key` / `--pin-keyset` /
-  `--pin-boot-registers` (Python) or `pinKey` / `pinKeyset` /
-  `pinBootRegisters` (Node.js) reporting a pinned check as passing
-  when the bundle value does not match the caller-supplied pin.
+  `--pin-boot-registers` / `--pin-tls-spki` (Python) or
+  `pinKey` / `pinKeyset` / `pinBootRegisters` / `pinTlsSpki` (Node.js)
+  reporting a pinned check as passing when the bundle value does not
+  match the caller-supplied pin, including a TLS SPKI pin passing for
+  the wrong hostname.
 - dstack compose and RTMR3 bugs: `mr_config_id` recomputation for
   both `0x01` and `0x03` MrConfigV3, SHA-384 RTMR3 event-log replay
   (including V1/V2 digests, the colon anti-framing rule, and
@@ -43,33 +45,51 @@ Only the latest commit on `main` receives security fixes.
   `--allow-publisher`), `--require-compose-policy` fail-closed
   behavior, and both-halves `request_hash` / `keyset_digest` binding
   reporting a check as passing when it should fail.
-- Intel TDX quote parsing bugs in v0.4.0: the pure-stdlib v4/v5
-  binary quote body parser (header, `tee_type`, body_type and
-  body_size, `sig_len`, truncation), the debug bit check, the
-  `aci.report_data.v1` `report_data_binding` commitment including
-  mismatched `quote_report_data`, and the measured hostname
-  TEE-only policy (served TLS domains, `allow_non_tee_domains`,
-  `tee_only_domains`, and environment-variable smuggling).
-- Offline DCAP bugs in the Python `--verify-quote` path: accepting a
-  quote when `dcap-qvl` rejects it, wrong TCB status or advisory
-  handling, or verifying without caller-supplied collateral.
+- Intel TDX quote parsing bugs: the v4/v5 binary quote body parser
+  (header, `tee_type`, body_type and body_size, `sig_len`,
+  truncation), the debug bit check, the `aci.report_data.v1`
+  `report_data_binding` commitment including mismatched
+  `quote_report_data`, and the measured hostname TEE-only policy
+  (served TLS domains, `allow_non_tee_domains`, `tee_only_domains`,
+  and environment-variable smuggling).
+- Native DCAP bugs in both engines (`dcap.py` and `dcap.mjs`):
+  accepting a quote with a forged quote or QE signature, a broken QE
+  report binding, a substituted PCK Root CA, tampered Intel TCB Info,
+  or expired collateral; wrong TCB status, advisory, FMSPC, QE status,
+  or TDX module identity handling; verifying without caller-supplied
+  collateral; or collapsing structured appraisal fields
+  (`tcb_status`, `advisory_ids`, `fmspc`, `qe_status`,
+  `tdx_module_id`, collateral validity dates) instead of preserving
+  them in the appraisal.
+- Differential oracle bugs: `--dcap-engine both` reporting success
+  when native and dcap-qvl disagree, or when either engine rejects
+  the quote.
+- `--attestation` chaining bugs: `receipt_bound_to_attestation`
+  reporting true for a different workload keyset digest or signing
+  key, or `attestation_verified` reporting true when the attestation
+  bundle fails any check.
+- `key_custody_consistent` reporting true when evidence key custody
+  receipt keys do not match the attestation workload keyset.
 - ADR-0081 signed pin bundle bugs: Ed25519 signature verification,
-  anti-rollback (`--min-seq`), duplicate JSON keys, and any
-  validly signed bundle that weakens a hardcoded guardrail
+  anti-rollback (`--min-seq`), duplicate JSON keys, and any validly
+  signed bundle that weakens a hardcoded guardrail
   (`report_data_binding`, `allow_tcb_status`, `tls_pin`,
   `tls_ingress_evidence`, `pccs_url`, `public_logs`, `init_script`,
   or an unapproved publisher).
+- Network behavior: `verify.py` or `verify.mjs` performing any
+  network access. Only the opt-in `scripts/capture_live.py` may do so.
 
 ## Out of scope
 
 - Hardware quote / Intel TDX DCAP chain verification and DCAP
-  collateral validation when `--verify-quote` is not used. When it
-  is used, the Python verifier uses caller-supplied local collateral
-  rather than live PCCS; obtaining trustworthy collateral and
-  choosing the epoch remains the caller's responsibility. The Node
-  engine does not run DCAP quote verification.
+  collateral validation when `--verify-quote` is not used. When it is
+  used, both engines use caller-supplied local collateral rather than
+  live PCCS; obtaining trustworthy collateral and choosing the epoch
+  remains the caller's responsibility.
 - Upstream GPU quotes behind `upstream.verified`, which remain
-  gateway-signed assertions.
+  gateway-signed assertions until providers chain upstream GPU
+  quotes. Container image `@sha256:` digests prove what ran, not
+  reproducible-build equivalence from public source.
 - NEAR AI ECDSA EIP-191 and ML-DSA receipts, which are out of scope
   for this zero-dependency Ed25519 verifier. Tinfoil is also out of
   scope: it uses pre-request `/.well-known/tinfoil-attestation` and
